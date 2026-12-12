@@ -1,0 +1,33 @@
+From 623df6b25af68b9ae5851b828115a558b93d4d83 Mon Sep 17 00:00:00 2001
+From: roy <397414+royka1@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 12:39:12 +0100
+Subject: [PATCH] drm/meson: route VD1 from its own interface when the GXM
+ plane moves to VD2
+
+With the video plane on VD2 nothing reads VD1 through the AFBC decoder,
+but VIU_MISC_CTRL0 bit 20 stayed as the last AFBC picture left it, and
+the GXM deinterlacer, which borrows VD1, got no data. Clear it when the
+plane moves to VD2; it is programmed again on the way back to VD1.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/meson/meson_crtc.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/drivers/gpu/drm/meson/meson_crtc.c b/drivers/gpu/drm/meson/meson_crtc.c
+index 54b433665..5d145773c 100644
+--- a/drivers/gpu/drm/meson/meson_crtc.c
++++ b/drivers/gpu/drm/meson/meson_crtc.c
+@@ -78,6 +78,9 @@ static void meson_crtc_select_vd(struct meson_drm *priv, bool vd2)
+ 			writel_relaxed(0, priv->io_base +
+ 				       _REG(VD1_IF0_GEN_REG));
+ 		}
++		/* VD1 reads its own interface again, not the AFBC decoder */
++		writel_bits_relaxed(VIU_CTRL0_AFBC_TO_VD1, 0,
++				    priv->io_base + _REG(VIU_MISC_CTRL0));
+ 	} else {
+ 		writel_bits_relaxed(VPP_VD2_PREBLEND | VPP_PREBLEND_ENABLE |
+ 				    VPP_VD2_ALPHA_MASK, 0,
+-- 
+2.56.1
+

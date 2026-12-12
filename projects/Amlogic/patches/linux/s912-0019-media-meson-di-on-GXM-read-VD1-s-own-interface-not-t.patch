@@ -1,0 +1,74 @@
+From 5ace801299abdbb34789810dbd708e36ffda04a9 Mon Sep 17 00:00:00 2001
+From: roy <397414+royka1@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 12:39:12 +0100
+Subject: [PATCH] media: meson-di: on GXM, read VD1's own interface, not the
+ AFBC decoder
+
+After the display has shown an AFBC picture, meson-drm leaves
+VIU_MISC_CTRL0 bit 20 set (VD1 fed by the AFBC decoder) even once the
+video plane is off or on VD2. A GXM deinterlacer job then gets no data
+from VD1 and every post stage times out; the capture buffers stay
+unwritten and show as green frames.
+
+Clear the bit while the deinterlacer holds VD1. The register is saved
+at claim and restored at release as before, and the bit is handed back
+with the routing bits if the display took VD1 during the job.
+
+Tested on an S912: 4K HEVC 10-bit (AFBC) followed by 1080i MPEG-2 in
+Kodi with the plane on VD2 gave a post timeout on every field before,
+and none with this change (~90 deinterlacer interrupts/s).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../platform/amlogic/meson-di/meson-di-hw-gx.c     | 14 +++++++++++---
+ .../platform/amlogic/meson-di/meson-di-regs.h      |  1 +
+ 2 files changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-hw-gx.c b/drivers/media/platform/amlogic/meson-di/meson-di-hw-gx.c
+index 9bc35b069..778880b30 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-hw-gx.c
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-hw-gx.c
+@@ -250,7 +250,13 @@ int meson_di_gx_claim(struct meson_di *di)
+ 	for (i = 0; i < ARRAY_SIZE(gx_vd1_regs); i++)
+ 		di->gx_vd1_save[i] = di_read(di, gx_vd1_regs[i]);
+ 
+-	gx_bits(di, VIU_MISC_CTRL0, VIU_MISC_VD1_TO_DI | VIU_MISC_DI_POST_WR,
++	/*
++	 * VD1 must read its own interface: the display leaves VD1 routed
++	 * from the AFBC decoder after showing an AFBC picture, and the post
++	 * stage then gets no data. The value is restored on release.
++	 */
++	gx_bits(di, VIU_MISC_CTRL0,
++		VIU_MISC_VD1_TO_DI | VIU_MISC_DI_POST_WR | VIU_MISC_AFBC_TO_VD1,
+ 		VIU_MISC_VD1_TO_DI_VAL | VIU_MISC_DI_POST_WR);
+ 
+ 	return 0;
+@@ -271,9 +277,11 @@ int meson_di_gx_release(struct meson_di *di)
+ 	 */
+ 	if (busy) {
+ 		gx_bits(di, VIU_MISC_CTRL0,
+-			VIU_MISC_VD1_TO_DI | VIU_MISC_DI_POST_WR,
++			VIU_MISC_VD1_TO_DI | VIU_MISC_DI_POST_WR |
++			VIU_MISC_AFBC_TO_VD1,
+ 			di->gx_vd1_save[0] &
+-			(VIU_MISC_VD1_TO_DI | VIU_MISC_DI_POST_WR));
++			(VIU_MISC_VD1_TO_DI | VIU_MISC_DI_POST_WR |
++			 VIU_MISC_AFBC_TO_VD1));
+ 		return -EBUSY;
+ 	}
+ 
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-regs.h b/drivers/media/platform/amlogic/meson-di/meson-di-regs.h
+index 5e3d8d22b..3f1d5d04d 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-regs.h
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-regs.h
+@@ -274,6 +274,7 @@
+ /* VIU_MISC_CTRL0: VD1 interface to the DI post stage, post write enable */
+ #define VIU_MISC_VD1_TO_DI		GENMASK(18, 16)
+ #define VIU_MISC_VD1_TO_DI_VAL		(5 << 16)
++#define VIU_MISC_AFBC_TO_VD1		BIT(20)
+ #define VIU_MISC_DI_POST_WR		BIT(28)
+ 
+ /* VPP_MISC: the display reads VD1 into the preblend */
+-- 
+2.56.1
+
