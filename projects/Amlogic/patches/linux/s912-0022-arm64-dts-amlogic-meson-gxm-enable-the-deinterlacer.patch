@@ -1,0 +1,44 @@
+From 5c008f6ffc490f2c5e76322aa4a6cf2dc4c48ffd Mon Sep 17 00:00:00 2001
+From: roy <397414+royka1@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 13:03:10 +0100
+Subject: [PATCH] arm64: dts: amlogic: meson-gxm: enable the deinterlacer
+
+meson-drm now moves its video plane to VD2 when this node is enabled,
+leaving VD1 to the deinterlacer's post stage, so the m2m deinterlacer
+can run during playback on every GXM board.
+
+Tested on an S912 (q200 DT) under Kodi: 1080i and 576i MPEG-2 and
+1080i H.264 deinterlaced through deinterlace_v4l2m2m.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/amlogic/meson-gxm.dtsi | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/amlogic/meson-gxm.dtsi b/arch/arm64/boot/dts/amlogic/meson-gxm.dtsi
+index 04b8aa7f1..926705e9a 100644
+--- a/arch/arm64/boot/dts/amlogic/meson-gxm.dtsi
++++ b/arch/arm64/boot/dts/amlogic/meson-gxm.dtsi
+@@ -277,9 +277,9 @@ &vdec {
+ &{/soc} {
+ 	/*
+ 	 * Deinterlacer. Before G12A its post stage reads the current field
+-	 * through the VD1 interface of the display, so the m2m driver can
+-	 * only run while the display is not showing a video plane; boards
+-	 * enable it when that is acceptable. One interrupt (the vendor
++	 * through the VD1 interface of the display. meson-drm shows its
++	 * video plane through VD2 instead while this node is enabled, so the
++	 * m2m driver can run during playback. One interrupt (the vendor
+ 	 * "de_irq") signals both stages. No clocks: VPU_CLKB is not modelled
+ 	 * on GX, and gating the VPU interrupt clock, which the display uses
+ 	 * without referencing it, stops the display's vsync interrupt.
+@@ -292,6 +292,5 @@ di: video-deinterlacer@d0105c00 {
+ 		power-domains = <&pwrc PWRC_GXBB_VPU_ID>;
+ 		amlogic,canvas = <&canvas>;
+ 		amlogic,hhi-sysctrl = <&sysctrl>;
+-		status = "disabled";
+ 	};
+ };
+-- 
+2.56.1
+

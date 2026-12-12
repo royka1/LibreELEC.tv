@@ -1,0 +1,74 @@
+From b993a527e4461bdbef2b44a6f7c85c6d09b144a0 Mon Sep 17 00:00:00 2001
+From: roy <397414+royka1@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 13:03:10 +0100
+Subject: [PATCH] drm/meson: show the GXM video plane through VD2 when the
+ deinterlacer is enabled
+
+The GXM deinterlacer's post stage reads through VD1, so it can only run
+while the video plane is shown through VD2. Make gx_video_vd2 a
+tri-state: -1 (default) turns VD2 on when an enabled "amlogic,gxm-di"
+node exists, 0 and 1 force it off or on. The value is resolved once at
+CRTC creation and can still be changed at runtime.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/meson/meson_crtc.c | 20 +++++++++++++++-----
+ 1 file changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/gpu/drm/meson/meson_crtc.c b/drivers/gpu/drm/meson/meson_crtc.c
+index 5d145773c..912bd6e75 100644
+--- a/drivers/gpu/drm/meson/meson_crtc.c
++++ b/drivers/gpu/drm/meson/meson_crtc.c
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <linux/bitfield.h>
++#include <linux/of.h>
+ #include <linux/soc/amlogic/meson-canvas.h>
+ 
+ #include <drm/drm_atomic_helper.h>
+@@ -32,12 +33,13 @@
+  * GXM can show the video plane through VD2 instead of VD1: VD2 enters the
+  * preblend, whose output goes through the VPP scaler like VD1 does. VD1 is
+  * then free for the GXM deinterlacer, whose post stage reads through it.
+- * Experimental; AFBC buffers stay on VD1. GXL and GXBB are untested.
++ * By default (-1) this is on when the deinterlacer is enabled in the
++ * device tree. AFBC buffers stay on VD1. GXL and GXBB are untested.
+  */
+-static bool gx_video_vd2;
+-module_param(gx_video_vd2, bool, 0644);
++static int gx_video_vd2 = -1;
++module_param(gx_video_vd2, int, 0644);
+ MODULE_PARM_DESC(gx_video_vd2,
+-		 "GXM: show the video plane through VD2 (frees VD1)");
++		 "GXM: show the video plane through VD2, freeing VD1 for the deinterlacer (-1: when it is enabled, default; 0: no; 1: yes)");
+ 
+ #define MESON_G12A_VIU_OFFSET	0x5ec0
+ #define MESON_S4_VIU_OFFSET	0xb6c0
+@@ -468,7 +470,7 @@ void meson_crtc_irq(struct meson_drm *priv)
+ 		u32 vd1_offset = meson_crtc->viu_offset;
+ 
+ 		if (meson_crtc->select_vd) {
+-			bool vd2 = READ_ONCE(gx_video_vd2) &&
++			bool vd2 = READ_ONCE(gx_video_vd2) > 0 &&
+ 				   !priv->viu.vd1_afbc;
+ 
+ 			meson_crtc->select_vd(priv, vd2);
+@@ -872,6 +874,14 @@ int meson_crtc_create(struct meson_drm *priv)
+ 		meson_crtc->enable_vd1 = meson_crtc_enable_vd1;
+ 		if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_GXM)) {
+ 			meson_crtc->select_vd = meson_crtc_select_vd;
++			if (gx_video_vd2 < 0) {
++				struct device_node *di;
++
++				di = of_find_compatible_node(NULL, NULL,
++							     "amlogic,gxm-di");
++				gx_video_vd2 = of_device_is_available(di);
++				of_node_put(di);
++			}
+ 			meson_crtc->enable_osd1_afbc =
+ 					meson_viu_gxm_enable_osd1_afbc;
+ 			meson_crtc->disable_osd1_afbc =
+-- 
+2.56.1
+
