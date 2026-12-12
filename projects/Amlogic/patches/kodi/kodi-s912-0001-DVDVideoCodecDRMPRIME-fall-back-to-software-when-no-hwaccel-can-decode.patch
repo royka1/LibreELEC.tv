@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: roy <397414+royka1@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 18:00:00 +0100
+Subject: [PATCH] DVDVideoCodecDRMPRIME: fall back to software when no hwaccel
+ can decode the stream
+
+FFmpeg's native AV1 decoder decodes only through a hwaccel. Kodi picks it
+whenever it offers a DRM PRIME hw config (here the V4L2 request hwaccel),
+even on a SoC without an AV1 decoder such as the S912. avcodec_open2()
+succeeds, and only the first picture finds that no hwaccel can take the
+stream: every packet then fails with ENOSYS ("send packet failed:
+Function not implemented"), and playback, e.g. YouTube in AV1, never
+starts. The software fallback in Open() only covers a failing
+avcodec_open2().
+
+On ENOSYS from avcodec_send_packet() or avcodec_receive_frame(), reopen
+once with CODEC_FORCE_SOFTWARE, which picks the software decoder for the
+codec (libdav1d for AV1), and send the failing packet again so decoding
+starts at that keyframe. The existing software path copies or converts
+the frames into DMA buffers as for any software decoder. Without a
+different software decoder, nothing changes. GetPicture() also returns
+VC_ERROR instead of using a freed codec context if the reopen fails.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
+@@ -321,6 +321,7 @@
+     return false;
+ 
+   m_hints = hints;
++  m_options = options;
+ 
+   const AVCodecHWConfig* pConfig = FindHWConfig(pCodec);
+   if (pConfig && (pConfig->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
+@@ -469,6 +470,9 @@
+   av_buffer_unref(&avpkt->buf);
+   av_free(avpkt);
+ 
++  if (ret == AVERROR(ENOSYS) && FallBackToSoftware())
++    return AddData(packet);
++
+   if (ret == AVERROR(EAGAIN))
+     return false;
+   else if (ret)
+@@ -539,6 +543,45 @@
+   av_packet_free(&avpkt);
+ }
+ 
++// FFmpeg's AV1 decoder decodes only through a hwaccel: when none can take the
++// stream (e.g. no AV1 decoder in the SoC), every packet fails with ENOSYS.
++// avcodec_open2() succeeded, so Open() could not fall back; reopen with the
++// software decoder (dav1d) here, once.
++bool CDVDVideoCodecDRMPRIME::FallBackToSoftware()
++{
++  if (m_hints.codecOptions & CODEC_FORCE_SOFTWARE)
++    return false;
++  m_hints.codecOptions |= CODEC_FORCE_SOFTWARE;
++
++  const AVCodec* codec = avcodec_find_decoder(m_hints.codec);
++  if (!codec || codec == m_pCodecContext->codec)
++  {
++    CLog::Log(LOGERROR, "CDVDVideoCodecDRMPRIME::{} - no hardware and no software decoder for {}",
++              __FUNCTION__, m_pCodecContext->codec->name);
++    return false;
++  }
++
++  CLog::Log(LOGWARNING,
++            "CDVDVideoCodecDRMPRIME::{} - {} cannot be decoded in hardware, using {} instead",
++            __FUNCTION__, m_pCodecContext->codec->name, codec->name);
++
++  m_filters.clear();
++  FilterClose();
++  avcodec_free_context(&m_pCodecContext);
++
++  CDVDStreamInfo hints(m_hints);
++  CDVDCodecOptions options(m_options);
++  if (!Open(hints, options))
++  {
++    CLog::Log(LOGERROR, "CDVDVideoCodecDRMPRIME::{} - unable to open {}", __FUNCTION__,
++              codec->name);
++    return false;
++  }
++
++  SetCodecControl(m_codecControlFlags);
++  return true;
++}
++
+ bool CDVDVideoCodecDRMPRIME::SetPictureParams(VideoPicture* pVideoPicture)
+ {
+   pVideoPicture->iWidth = m_pFrame->width;
+@@ -1095,6 +1138,9 @@
+ 
+ CDVDVideoCodec::VCReturn CDVDVideoCodecDRMPRIME::GetPicture(VideoPicture* pVideoPicture)
+ {
++  if (!m_pCodecContext)
++    return VC_ERROR;
++
+   if (m_codecControlFlags & DVD_CODEC_CTRL_DRAIN)
+     Drain();
+ 
+@@ -1126,6 +1172,8 @@
+     }
+     return VC_EOF;
+   }
++  else if (ret == AVERROR(ENOSYS) && FallBackToSoftware())
++    return VC_BUFFER;
+   else if (ret)
+   {
+     char err[AV_ERROR_MAX_STRING_SIZE] = {};
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
++#include "cores/VideoPlayer/DVDCodecs/DVDCodecs.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+ #include "cores/VideoPlayer/DVDStreamInfo.h"
+ 
+@@ -41,6 +42,7 @@
+ 
+ protected:
+   void Drain();
++  bool FallBackToSoftware();
+   bool SetPictureParams(VideoPicture* pVideoPicture);
+   void UpdateProcessInfo(struct AVCodecContext* avctx, const enum AVPixelFormat fmt);
+   CDVDVideoCodec::VCReturn ProcessFilterIn();
+@@ -58,6 +60,7 @@
+   std::string m_filters;
+   int m_codecControlFlags = 0;
+   CDVDStreamInfo m_hints;
++  CDVDCodecOptions m_options;
+   double m_DAR = 1.0;
+   bool m_checkedDeinterlace = false;
+   AVCodecContext* m_pCodecContext = nullptr;
