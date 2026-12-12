@@ -1,0 +1,432 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: roy <397414+royka1@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 03:23:47 +0100
+Subject: [PATCH] avcodec: add the MPEG-4 Part 2 V4L2 request hwaccel
+
+Fill the V4L2 stateless MPEG-4 controls from the MPEG-4 decoder state and
+submit each VOP, from its start code to the next start code, with the
+offset of its first macroblock. At init the VOL is passed to the driver so
+that it can refuse the stream before decoding, letting the software
+decoder take over.
+
+FFmpeg does not keep the VOL version, OBMC and complexity estimation
+flags: the version is the lowest one that allows the tools in use, OBMC
+is disabled as in every profile FFmpeg decodes, and complexity estimation
+is disabled unless the VOP header carries estimation bits.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ configure                       |   3 +
+ libavcodec/Makefile             |   1 +
+ libavcodec/h263dec.c            |   3 +
+ libavcodec/hwaccels.h           |   1 +
+ libavcodec/mpeg4videodec.c      |   3 +
+ libavcodec/v4l2_request_mpeg4.c | 323 ++++++++++++++++++++++++++++++++
+ 6 files changed, 334 insertions(+)
+ create mode 100644 libavcodec/v4l2_request_mpeg4.c
+
+diff --git a/configure b/configure
+index e6ac81f..372918b 100755
+--- a/configure
++++ b/configure
+@@ -3512,6 +3512,8 @@ mpeg2_videotoolbox_hwaccel_deps="videotoolbox"
+ mpeg2_videotoolbox_hwaccel_select="mpeg2video_decoder"
+ mpeg4_nvdec_hwaccel_deps="nvdec"
+ mpeg4_nvdec_hwaccel_select="mpeg4_decoder"
++mpeg4_v4l2request_hwaccel_deps="v4l2_request mpeg4_v4l2_request"
++mpeg4_v4l2request_hwaccel_select="mpeg4_decoder"
+ mpeg4_vaapi_hwaccel_deps="vaapi"
+ mpeg4_vaapi_hwaccel_select="mpeg4_decoder"
+ mpeg4_vdpau_hwaccel_deps="vdpau"
+@@ -7682,6 +7684,7 @@ if enabled v4l2_request; then
+     check_cc h264_v4l2_request linux/videodev2.h "int i = V4L2_CID_STATELESS_H264_DECODE_MODE"
+     check_cc hevc_v4l2_request linux/videodev2.h "int i = V4L2_CID_STATELESS_HEVC_SPS"
+     check_cc mpeg2_v4l2_request linux/videodev2.h "int i = V4L2_CID_STATELESS_MPEG2_SEQUENCE"
++    check_cc mpeg4_v4l2_request linux/videodev2.h "int i = V4L2_CID_STATELESS_MPEG4_VOL"
+     check_cc v4l2_m2m_hold_capture_buf linux/videodev2.h "int i = V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF"
+     check_cc vp8_v4l2_request linux/videodev2.h "int i = V4L2_CID_STATELESS_VP8_FRAME"
+     check_cc vp9_v4l2_request linux/videodev2.h "int i = V4L2_CID_STATELESS_VP9_FRAME"
+diff --git a/libavcodec/Makefile b/libavcodec/Makefile
+index da0106f..54d56b9 100644
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -1092,6 +1092,7 @@ OBJS-$(CONFIG_MPEG2_VAAPI_HWACCEL)        += vaapi_mpeg2.o
+ OBJS-$(CONFIG_MPEG2_VDPAU_HWACCEL)        += vdpau_mpeg12.o
+ OBJS-$(CONFIG_MPEG2_VIDEOTOOLBOX_HWACCEL) += videotoolbox.o
+ OBJS-$(CONFIG_MPEG4_NVDEC_HWACCEL)        += nvdec_mpeg4.o
++OBJS-$(CONFIG_MPEG4_V4L2REQUEST_HWACCEL)  += v4l2_request_mpeg4.o
+ OBJS-$(CONFIG_MPEG4_VAAPI_HWACCEL)        += vaapi_mpeg4.o
+ OBJS-$(CONFIG_MPEG4_VDPAU_HWACCEL)        += vdpau_mpeg4.o
+ OBJS-$(CONFIG_MPEG4_VIDEOTOOLBOX_HWACCEL) += videotoolbox.o
+diff --git a/libavcodec/h263dec.c b/libavcodec/h263dec.c
+index 23fd16b..db5cd9b 100644
+--- a/libavcodec/h263dec.c
++++ b/libavcodec/h263dec.c
+@@ -61,6 +61,9 @@ static const enum AVPixelFormat h263_hwaccel_pixfmt_list_420[] = {
+ #endif
+ #if CONFIG_H263_VIDEOTOOLBOX_HWACCEL || CONFIG_MPEG4_VIDEOTOOLBOX_HWACCEL
+     AV_PIX_FMT_VIDEOTOOLBOX,
++#endif
++#if CONFIG_MPEG4_V4L2REQUEST_HWACCEL
++    AV_PIX_FMT_DRM_PRIME,
+ #endif
+     AV_PIX_FMT_YUV420P,
+     AV_PIX_FMT_NONE
+diff --git a/libavcodec/hwaccels.h b/libavcodec/hwaccels.h
+index 78c9ab2..98b4cf7 100644
+--- a/libavcodec/hwaccels.h
++++ b/libavcodec/hwaccels.h
+@@ -69,6 +69,7 @@ extern const struct FFHWAccel ff_mpeg2_vaapi_hwaccel;
+ extern const struct FFHWAccel ff_mpeg2_vdpau_hwaccel;
+ extern const struct FFHWAccel ff_mpeg2_videotoolbox_hwaccel;
+ extern const struct FFHWAccel ff_mpeg4_nvdec_hwaccel;
++extern const struct FFHWAccel ff_mpeg4_v4l2request_hwaccel;
+ extern const struct FFHWAccel ff_mpeg4_vaapi_hwaccel;
+ extern const struct FFHWAccel ff_mpeg4_vdpau_hwaccel;
+ extern const struct FFHWAccel ff_mpeg4_videotoolbox_hwaccel;
+diff --git a/libavcodec/mpeg4videodec.c b/libavcodec/mpeg4videodec.c
+index 9cfb3cd..37375d2 100644
+--- a/libavcodec/mpeg4videodec.c
++++ b/libavcodec/mpeg4videodec.c
+@@ -4102,6 +4102,9 @@ const FFCodec ff_mpeg4_decoder = {
+ #if CONFIG_MPEG4_NVDEC_HWACCEL
+                                HWACCEL_NVDEC(mpeg4),
+ #endif
++#if CONFIG_MPEG4_V4L2REQUEST_HWACCEL
++                               HWACCEL_V4L2REQUEST(mpeg4),
++#endif
+ #if CONFIG_MPEG4_VAAPI_HWACCEL
+                                HWACCEL_VAAPI(mpeg4),
+ #endif
+diff --git a/libavcodec/v4l2_request_mpeg4.c b/libavcodec/v4l2_request_mpeg4.c
+new file mode 100644
+index 0000000..1eb8632
+--- /dev/null
++++ b/libavcodec/v4l2_request_mpeg4.c
+@@ -0,0 +1,323 @@
++/*
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include "config.h"
++
++#include "libavutil/common.h"
++#include "hwaccel_internal.h"
++#include "hwconfig.h"
++#include "mathops.h"
++#include "mpeg4videodec.h"
++#include "mpeg4videodefs.h"
++#include "mpegvideo.h"
++#include "v4l2_request.h"
++
++typedef struct V4L2RequestControlsMPEG4 {
++    V4L2RequestPictureContext pic;
++    struct v4l2_ctrl_mpeg4_vol vol;
++    struct v4l2_ctrl_mpeg4_vop vop;
++    struct v4l2_ctrl_mpeg4_quantisation quantisation;
++} V4L2RequestControlsMPEG4;
++
++/* Reconstruct the intra_dc_vlc_thr syntax element */
++static uint8_t mpeg4_intra_dc_vlc_thr(const Mpeg4DecContext *ctx)
++{
++    switch (ctx->intra_dc_threshold) {
++    case 99: return 0;
++    case 13: return 1;
++    case 15: return 2;
++    case 17: return 3;
++    case 19: return 4;
++    case 21: return 5;
++    case 23: return 6;
++    case 0:  return 7;
++    }
++    return 0;
++}
++
++static void v4l2_request_mpeg4_fill_vol(AVCodecContext *avctx,
++                                        struct v4l2_ctrl_mpeg4_vol *vol,
++                                        struct v4l2_ctrl_mpeg4_quantisation *quant)
++{
++    const Mpeg4DecContext *ctx = avctx->priv_data;
++    const MPVContext *s = &ctx->h.c;
++
++    *vol = (struct v4l2_ctrl_mpeg4_vol) {
++        /* ISO/IEC 14496-2: Video Object Layer */
++        .video_object_layer_width = s->width,
++        .video_object_layer_height = s->height,
++        .vop_time_increment_resolution = avctx->framerate.num,
++        .video_object_type_indication = ctx->vo_type,
++        /* FFmpeg does not keep it: the lowest version with these tools */
++        .video_object_layer_verid = s->quarter_sample || ctx->new_pred ||
++                                    ctx->vol_sprite_usage == GMC_SPRITE ? 2 : 1,
++        .video_object_layer_shape = ctx->shape,
++        .chroma_format = CHROMA_420,
++        .sprite_enable = ctx->vol_sprite_usage,
++        .no_of_sprite_warping_points = ctx->num_sprite_warping_points,
++        .sprite_warping_accuracy = ctx->sprite_warping_accuracy,
++        .quant_precision = ctx->quant_precision,
++        .bits_per_pixel = 8,
++    };
++
++    /* Visual Object Sequence: profile_and_level_indication */
++    if (avctx->profile >= 0 && avctx->profile <= 15 &&
++        avctx->level >= 0 && avctx->level <= 15)
++        vol->profile_and_level_indication =
++            avctx->profile << 4 | (avctx->profile || avctx->level ? avctx->level : 8);
++
++    if (!s->progressive_sequence)
++        vol->flags |= V4L2_MPEG4_VOL_FLAG_INTERLACED;
++    /* Simple and Advanced Simple: OBMC is always disabled */
++    vol->flags |= V4L2_MPEG4_VOL_FLAG_OBMC_DISABLE;
++    if (ctx->sprite_brightness_change)
++        vol->flags |= V4L2_MPEG4_VOL_FLAG_SPRITE_BRIGHTNESS_CHANGE;
++    if (ctx->mpeg_quant)
++        vol->flags |= V4L2_MPEG4_VOL_FLAG_QUANT_TYPE;
++    if (s->quarter_sample)
++        vol->flags |= V4L2_MPEG4_VOL_FLAG_QUARTER_SAMPLE;
++    if (!ctx->cplx_estimation_trash_i && !ctx->cplx_estimation_trash_p &&
++        !ctx->cplx_estimation_trash_b)
++        vol->flags |= V4L2_MPEG4_VOL_FLAG_COMPLEXITY_ESTIMATION_DISABLE;
++    if (!ctx->resync_marker)
++        vol->flags |= V4L2_MPEG4_VOL_FLAG_RESYNC_MARKER_DISABLE;
++    if (ctx->h.data_partitioning)
++        vol->flags |= V4L2_MPEG4_VOL_FLAG_DATA_PARTITIONED;
++    if (ctx->rvlc)
++        vol->flags |= V4L2_MPEG4_VOL_FLAG_REVERSIBLE_VLC;
++    if (ctx->new_pred)
++        vol->flags |= V4L2_MPEG4_VOL_FLAG_NEWPRED_ENABLE;
++    if (ctx->scalability)
++        vol->flags |= V4L2_MPEG4_VOL_FLAG_SCALABILITY;
++    /* low_delay is only coded in vol_control_parameters */
++    if (ctx->vol_control_parameters && s->low_delay)
++        vol->flags |= V4L2_MPEG4_VOL_FLAG_LOW_DELAY;
++    /* FFmpeg keeps a denominator of 1 when the rate is not fixed */
++    if (avctx->framerate.den > 1) {
++        vol->flags |= V4L2_MPEG4_VOL_FLAG_FIXED_VOP_RATE;
++        vol->fixed_vop_time_increment = avctx->framerate.den;
++    }
++
++    for (int i = 0; i < 64; i++) {
++        int n = s->idsp.idct_permutation[ff_zigzag_direct[i]];
++        quant->intra_quant_mat[i] = s->intra_matrix[n];
++        quant->nonintra_quant_mat[i] = s->inter_matrix[n];
++    }
++}
++
++static void v4l2_request_mpeg4_fill_vop(AVCodecContext *avctx,
++                                        struct v4l2_ctrl_mpeg4_vop *vop)
++{
++    const Mpeg4DecContext *ctx = avctx->priv_data;
++    const MPVContext *s = &ctx->h.c;
++    int64_t res = avctx->framerate.num;
++    int64_t base;
++
++    *vop = (struct v4l2_ctrl_mpeg4_vop) {
++        /* ISO/IEC 14496-2: Video Object Plane */
++        .vop_coding_type = s->pict_type - AV_PICTURE_TYPE_I,
++        .intra_dc_vlc_thr = mpeg4_intra_dc_vlc_thr(ctx),
++        .vop_quant = s->qscale,
++        .vop_fcode_forward = s->pict_type == AV_PICTURE_TYPE_I ? 1 : ctx->f_code,
++        .vop_fcode_backward = s->pict_type == AV_PICTURE_TYPE_B ? ctx->b_code : 1,
++    };
++
++    /* modulo_time_base and vop_time_increment, as ff_mpeg4_decode_picture_header() combined them */
++    base = s->pict_type != AV_PICTURE_TYPE_B ? s->time_base :
++           res > 0 ? s->time / res : s->last_time_base;
++    vop->modulo_time_base = av_clip_uint8(base - s->last_time_base);
++    vop->vop_time_increment = av_clip_uint16(s->time - base * res);
++
++    if (s->no_rounding)
++        vop->flags |= V4L2_MPEG4_VOP_FLAG_ROUNDING_TYPE;
++    if (!s->progressive_sequence) {
++        if (s->top_field_first)
++            vop->flags |= V4L2_MPEG4_VOP_FLAG_TOP_FIELD_FIRST;
++        if (s->alternate_scan)
++            vop->flags |= V4L2_MPEG4_VOP_FLAG_ALTERNATE_VERTICAL_SCAN;
++    }
++
++    if (!(ctx->cplx_estimation_trash_i == 0 && ctx->cplx_estimation_trash_p == 0 &&
++          ctx->cplx_estimation_trash_b == 0)) {
++        int bits = ctx->cplx_estimation_trash_i;
++        if (s->pict_type != AV_PICTURE_TYPE_I)
++            bits += ctx->cplx_estimation_trash_p;
++        if (s->pict_type == AV_PICTURE_TYPE_B)
++            bits += ctx->cplx_estimation_trash_b;
++        vop->complexity_estimation_bits = av_clip_uint8(bits);
++    }
++
++    if (s->pict_type == AV_PICTURE_TYPE_S) {
++        for (int i = 0; i < ctx->num_sprite_warping_points &&
++                        i < V4L2_MPEG4_NUM_SPRITE_WARPING_POINTS; i++) {
++            vop->sprite_trajectory_du[i] = (int16_t)ctx->sprite_traj[i][0];
++            vop->sprite_trajectory_dv[i] = (int16_t)ctx->sprite_traj[i][1];
++        }
++    }
++
++    if (s->pict_type != AV_PICTURE_TYPE_I && s->last_pic.ptr) {
++        vop->forward_ref_ts =
++            ff_v4l2_request_get_capture_timestamp(s->last_pic.ptr->f);
++        vop->forward_ref_vop_coding_type =
++            s->last_pic.ptr->f->pict_type - AV_PICTURE_TYPE_I;
++    }
++
++    if (s->pict_type == AV_PICTURE_TYPE_B && s->next_pic.ptr) {
++        vop->backward_ref_ts =
++            ff_v4l2_request_get_capture_timestamp(s->next_pic.ptr->f);
++        vop->backward_ref_vop_coding_type =
++            s->next_pic.ptr->f->pict_type - AV_PICTURE_TYPE_I;
++        vop->trb = s->pb_time;
++        vop->trd = s->pp_time;
++        vop->trb_field = s->pb_field_time;
++        vop->trd_field = s->pp_field_time;
++    }
++}
++
++static int v4l2_request_mpeg4_start_frame(AVCodecContext *avctx,
++                                          av_unused const AVBufferRef *buf_ref,
++                                          av_unused const uint8_t *buffer,
++                                          av_unused uint32_t size)
++{
++    const Mpeg4DecContext *ctx = avctx->priv_data;
++    const MPVContext *s = &ctx->h.c;
++    V4L2RequestControlsMPEG4 *controls = s->cur_pic.ptr->hwaccel_picture_private;
++    int ret;
++
++    ret = ff_v4l2_request_start_frame(avctx, &controls->pic, s->cur_pic.ptr->f);
++    if (ret)
++        return ret;
++
++    v4l2_request_mpeg4_fill_vol(avctx, &controls->vol, &controls->quantisation);
++    v4l2_request_mpeg4_fill_vop(avctx, &controls->vop);
++
++    return 0;
++}
++
++/*
++ * @buffer starts with the byte holding the first bit of the first macroblock
++ * and runs to the end of the packet. The OUTPUT buffer holds the VOP from its
++ * start code, and nothing after it: a packed packet goes on with the next VOP.
++ */
++static int v4l2_request_mpeg4_decode_slice(AVCodecContext *avctx,
++                                           const uint8_t *buffer, uint32_t size)
++{
++    const Mpeg4DecContext *ctx = avctx->priv_data;
++    const H263DecContext *h = &ctx->h;
++    V4L2RequestControlsMPEG4 *controls = h->c.cur_pic.ptr->hwaccel_picture_private;
++    const uint8_t *base = h->gb.buffer;
++    const uint8_t *vop = NULL, *end = buffer + size;
++
++    if (buffer < base + 4)
++        return AVERROR_INVALIDDATA;
++
++    /* No start code can occur in the VOP header: the last one is the VOP's */
++    for (const uint8_t *p = buffer - 4; p >= base; p--) {
++        if (!p[0] && !p[1] && p[2] == 1) {
++            if (p[3] == (VOP_STARTCODE & 0xff))
++                vop = p;
++            break;
++        }
++    }
++    if (!vop)
++        return AVERROR_INVALIDDATA;
++
++    for (const uint8_t *p = buffer; p + 3 <= end; p++) {
++        if (!p[0] && !p[1] && p[2] == 1) {
++            end = p;
++            break;
++        }
++    }
++
++    controls->vop.data_bit_offset = (buffer - vop) * 8 + get_bits_count(&h->gb) % 8;
++
++    return ff_v4l2_request_append_output(avctx, &controls->pic, vop, end - vop);
++}
++
++static int v4l2_request_mpeg4_end_frame(AVCodecContext *avctx)
++{
++    const MPVContext *s = avctx->priv_data;
++    V4L2RequestControlsMPEG4 *controls = s->cur_pic.ptr->hwaccel_picture_private;
++
++    struct v4l2_ext_control control[] = {
++        {
++            .id = V4L2_CID_STATELESS_MPEG4_VOL,
++            .ptr = &controls->vol,
++            .size = sizeof(controls->vol),
++        },
++        {
++            .id = V4L2_CID_STATELESS_MPEG4_VOP,
++            .ptr = &controls->vop,
++            .size = sizeof(controls->vop),
++        },
++        {
++            .id = V4L2_CID_STATELESS_MPEG4_QUANTISATION,
++            .ptr = &controls->quantisation,
++            .size = sizeof(controls->quantisation),
++        },
++    };
++
++    return ff_v4l2_request_decode_frame(avctx, &controls->pic,
++                                        control, FF_ARRAY_ELEMS(control));
++}
++
++static int v4l2_request_mpeg4_init(AVCodecContext *avctx)
++{
++    const Mpeg4DecContext *ctx = avctx->priv_data;
++    struct v4l2_ctrl_mpeg4_vol vol;
++    struct v4l2_ctrl_mpeg4_quantisation quantisation;
++    struct v4l2_ext_control control[] = {
++        {
++            .id = V4L2_CID_STATELESS_MPEG4_VOL,
++            .ptr = &vol,
++            .size = sizeof(vol),
++        },
++    };
++
++    if (ctx->h.c.studio_profile)
++        return AVERROR(ENOSYS);
++
++    /* Lets the driver refuse the tools or the coded size before decoding. */
++    v4l2_request_mpeg4_fill_vol(avctx, &vol, &quantisation);
++
++    return ff_v4l2_request_init(avctx, control, FF_ARRAY_ELEMS(control), NULL);
++}
++
++static int v4l2_request_mpeg4_frame_params(AVCodecContext *avctx,
++                                           AVBufferRef *hw_frames_ctx)
++{
++    return ff_v4l2_request_frame_params(avctx, hw_frames_ctx,
++                                        V4L2_PIX_FMT_MPEG4_SLICE, 8);
++}
++
++const FFHWAccel ff_mpeg4_v4l2request_hwaccel = {
++    .p.name             = "mpeg4_v4l2request",
++    .p.type             = AVMEDIA_TYPE_VIDEO,
++    .p.id               = AV_CODEC_ID_MPEG4,
++    .p.pix_fmt          = AV_PIX_FMT_DRM_PRIME,
++    .start_frame        = v4l2_request_mpeg4_start_frame,
++    .decode_slice       = v4l2_request_mpeg4_decode_slice,
++    .end_frame          = v4l2_request_mpeg4_end_frame,
++    .flush              = ff_v4l2_request_flush,
++    .frame_priv_data_size = sizeof(V4L2RequestControlsMPEG4),
++    .init               = v4l2_request_mpeg4_init,
++    .uninit             = ff_v4l2_request_uninit,
++    .priv_data_size     = sizeof(V4L2RequestContext),
++    .frame_params       = v4l2_request_mpeg4_frame_params,
++    .caps_internal      = HWACCEL_CAP_ASYNC_SAFE,
++};
+-- 
+2.56.1
+
