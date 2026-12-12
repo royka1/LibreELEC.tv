@@ -22,3 +22,29 @@ if [ "${SYS_CPUFREQ_GOV}" = "ondemand" ]; then
 else
   echo "cpufreq: settings not found for current cpu governor." | systemd-cat -p info
 fi
+
+# Amlogic S912 (GXM): limit the CPU cluster that the firmware clocks up to
+# 1.512 GHz to 1.2 GHz. A test box hung under full CPU load at 1.512 GHz
+# and was stable at 1.2 GHz; hardware video decoding does not need more.
+# Override in /storage/.config/cpufreq.conf (see cpufreq.conf.sample):
+#   GXM_CPU_MAX_KHZ=off       no limit (firmware maximum)
+#   GXM_CPU_MAX_KHZ=<kHz>     another limit, e.g. 1000000
+GXM_CPU_MAX_KHZ=1200000
+GXM_CPUFREQ_CONF=/storage/.config/cpufreq.conf
+
+if tr '\0' '\n' </proc/device-tree/compatible 2>/dev/null | grep -qx "amlogic,meson-gxm"; then
+  if [ -f "${GXM_CPUFREQ_CONF}" ]; then
+    value=$(sed -n -E 's/^[[:space:]]*GXM_CPU_MAX_KHZ="?([0-9]+|off)"?[[:space:]]*$/\1/p' "${GXM_CPUFREQ_CONF}" | tail -n 1)
+    [ -n "${value}" ] && GXM_CPU_MAX_KHZ="${value}"
+  fi
+  if [ "${GXM_CPU_MAX_KHZ}" = "off" ]; then
+    echo "cpufreq: GXM CPU clock limit disabled in ${GXM_CPUFREQ_CONF}" | systemd-cat -t cpufreq -p info
+  else
+    for policy in /sys/devices/system/cpu/cpufreq/policy*; do
+      if [ "$(cat "${policy}/cpuinfo_max_freq")" -gt "${GXM_CPU_MAX_KHZ}" ]; then
+        echo "${GXM_CPU_MAX_KHZ}" >"${policy}/scaling_max_freq"
+      fi
+    done
+    echo "cpufreq: GXM CPU clock limited to ${GXM_CPU_MAX_KHZ} kHz (${GXM_CPUFREQ_CONF} to change)" | systemd-cat -t cpufreq -p info
+  fi
+fi

@@ -1,0 +1,17 @@
+# CPU clock settings for Amlogic boxes, read once at boot.
+# To use them, copy this file to cpufreq.conf in this folder, edit it and
+# reboot. Delete cpufreq.conf to return to the defaults.
+#
+# Amlogic S912 (GXM) boxes: LibreELEC limits the four faster CPU cores to
+# 1.2 GHz instead of the firmware maximum of 1.512 GHz, because a test box
+# hung under full CPU load at 1.512 GHz. Hardware video decoding does not
+# need more; software decoding and add-ons are up to ~20% faster without
+# the limit. If the box hangs or reboots under load without the limit,
+# delete cpufreq.conf again.
+#
+#   GXM_CPU_MAX_KHZ=off        no limit (firmware maximum)
+#   GXM_CPU_MAX_KHZ=1200000    the default limit, in kHz
+#
+# Check the result: cat /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq
+
+#GXM_CPU_MAX_KHZ=off
