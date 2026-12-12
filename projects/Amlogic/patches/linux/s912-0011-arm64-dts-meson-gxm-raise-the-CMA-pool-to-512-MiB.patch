@@ -1,0 +1,51 @@
+From 94f1897701e4bf4b2cc4ebd545d2b1de63d4f777 Mon Sep 17 00:00:00 2001
+From: roy <397414+royka1@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 05:56:38 +0100
+Subject: [PATCH] arm64: dts: meson-gxm: raise the CMA pool to 512 MiB
+
+A 3840x2080 HEVC Main 10 stream played in Kodi failed every few
+frames with "dma alloc of size 16056320 failed" and Kodi logged
+"send packet failed: Cannot allocate memory": the 384 MiB GX pool
+was exhausted. GXM decodes 10-bit HEVC/VP9 into AM21B frames of
+16 MiB each at this size, and Kodi opens FFmpeg with one frame thread
+per core, eight on S912, each holding a frame in flight. Measured with
+the FFmpeg CLI on the same stream (DPB 5): 179 MiB of CMA with one or
+two threads, 211 MiB with four, 278 MiB with eight. Kodi adds its GUI
+buffers and its render queue (~120 MiB), so the session needs about
+400 MiB.
+
+S912 boards ship with 2 GiB or more, and the pool is reusable, so
+movable pages still use it while no video plays. Give GXM 512 MiB;
+GXBB/GXL keep 384 MiB (four cores, smaller demand).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/amlogic/meson-gxm.dtsi | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/amlogic/meson-gxm.dtsi b/arch/arm64/boot/dts/amlogic/meson-gxm.dtsi
+index a9ff9b831..2788dcdc1 100644
+--- a/arch/arm64/boot/dts/amlogic/meson-gxm.dtsi
++++ b/arch/arm64/boot/dts/amlogic/meson-gxm.dtsi
+@@ -6,6 +6,18 @@
+ 
+ #include "meson-gxl.dtsi"
+ 
++/*
++ * 4K 10-bit HEVC/VP9 frames are 16 MiB each (AM21B). With Kodi's eight
++ * FFmpeg frame threads (one per S912 core), the stream's DPB and Kodi's
++ * render queue, one 3840x2080 Main 10 session needed ~400 MiB of CMA,
++ * more than the 384 MiB GX pool; decoding then failed with ENOMEM on
++ * every new CAPTURE buffer. S912 boards ship with 2 GiB or more and the
++ * pool is reusable, so give GXM 512 MiB.
++ */
++&{/reserved-memory/linux,cma} {
++	size = <0x0 0x20000000>;
++};
++
+ / {
+ 	compatible = "amlogic,meson-gxm";
+ 
+-- 
+2.56.1
+
