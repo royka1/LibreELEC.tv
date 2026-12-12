@@ -1,0 +1,124 @@
+From 783d1cde4a38be0229c33580c793cac21ae748fa Mon Sep 17 00:00:00 2001
+From: roy <397414+royka1@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 07:32:30 +0100
+Subject: [PATCH 12/14] dt-bindings: media: amlogic,g12a-di: add the GXM
+ deinterlacer
+
+The GXM deinterlacer has the same pre stage as G12A but no read
+interface of its own for the current field in the post stage, which
+reads it through the VD1 interface of the video output instead. One
+interrupt line (GIC SPI 46, the vendor "de_irq") signals both stages,
+and the GX clock controller does not model VPU_CLKB: the bootloader
+leaves it running.
+
+Allow one interrupt and the VPU interrupt clock alone for amlogic,gxm-di.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/media/amlogic,g12a-di.yaml       | 55 +++++++++++++++----
+ 1 file changed, 45 insertions(+), 10 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/media/amlogic,g12a-di.yaml b/Documentation/devicetree/bindings/media/amlogic,g12a-di.yaml
+index 80407f052..2d429a034 100644
+--- a/Documentation/devicetree/bindings/media/amlogic,g12a-di.yaml
++++ b/Documentation/devicetree/bindings/media/amlogic,g12a-di.yaml
+@@ -4,19 +4,22 @@
+ $id: http://devicetree.org/schemas/media/amlogic,g12a-di.yaml#
+ $schema: http://devicetree.org/meta-schemas/core.yaml#
+ 
+-title: Amlogic G12A/G12B/SM1/S4 video deinterlacer
++title: Amlogic GXM/G12A/G12B/SM1/S4 video deinterlacer
+ 
+ maintainers:
+   - Christian Hewitt <christianshewitt@gmail.com>
+ 
+ description:
+-  The video deinterlacer (DI) of the Amlogic G12A, G12B, SM1 and S4 SoCs reads
+-  interlaced frames from memory and writes progressive frames back to
+-  memory. Its registers are part of the VPU register space.
++  The video deinterlacer (DI) of the Amlogic GXM, G12A, G12B, SM1 and S4 SoCs
++  reads interlaced frames from memory and writes progressive frames back to
++  memory. Its registers are part of the VPU register space. On GXM the post
++  stage reads the current field through the VD1 interface of the video
++  output, and one interrupt signals both stages.
+ 
+ properties:
+   compatible:
+     enum:
++      - amlogic,gxm-di
+       - amlogic,g12a-di
+       - amlogic,g12b-di
+       - amlogic,sm1-di
+@@ -26,24 +29,24 @@ properties:
+     maxItems: 1
+ 
+   interrupts:
++    minItems: 1
+     items:
+       - description: pre-processing done
+       - description: post-processing done
+ 
+   interrupt-names:
++    minItems: 1
+     items:
+       - const: pre
+       - const: post
+ 
+   clocks:
+-    items:
+-      - description: deinterlacer core clock
+-      - description: VPU interrupt clock
++    minItems: 1
++    maxItems: 2
+ 
+   clock-names:
+-    items:
+-      - const: vpu_clkb
+-      - const: vpu_intr
++    minItems: 1
++    maxItems: 2
+ 
+   power-domains:
+     maxItems: 1
+@@ -67,6 +70,38 @@ required:
+   - amlogic,canvas
+ 
+ allOf:
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: amlogic,gxm-di
++    then:
++      properties:
++        interrupts:
++          maxItems: 1
++        interrupt-names:
++          maxItems: 1
++        clocks:
++          items:
++            - description: VPU interrupt clock
++        clock-names:
++          items:
++            - const: vpu_intr
++    else:
++      properties:
++        interrupts:
++          minItems: 2
++        interrupt-names:
++          minItems: 2
++        clocks:
++          items:
++            - description: deinterlacer core clock
++            - description: VPU interrupt clock
++        clock-names:
++          items:
++            - const: vpu_clkb
++            - const: vpu_intr
++
+   - if:
+       properties:
+         compatible:
+-- 
+2.56.1
+
