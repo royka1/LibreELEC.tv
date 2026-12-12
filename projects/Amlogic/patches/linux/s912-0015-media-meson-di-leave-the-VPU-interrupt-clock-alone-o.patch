@@ -1,0 +1,198 @@
+From c280611fc930a16b3599b415705795afb3bd60c9 Mon Sep 17 00:00:00 2001
+From: roy <397414+royka1@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 07:52:20 +0100
+Subject: [PATCH] media: meson-di: leave the VPU interrupt clock alone on GXM
+
+The GXM deinterlacer took the VPU interrupt clock (HHI_GCLK_MPEG2 bit
+25, CLKID_VPU_INTR) and gated it on runtime suspend. On GX nothing else
+references that gate: the display (meson-drm, HDMI TX) uses it without
+claiming it, and it stays on only because the clock is CLK_IGNORE_UNUSED.
+The first DI runtime suspend therefore turned it off, which stops the
+display's vsync interrupt: atomic commits then time out waiting for
+vblank and Kodi's GUI thread blocks. Seen on an S912 after DI tests;
+setting the gate again brought vsync back at 60 Hz. G12A and later are
+not affected because their HDMI TX node holds the same clock.
+
+Take no clocks on GX (VPU_CLKB is not modelled there either), drop them
+from the GXM node and the binding, and refuse to probe if the bootloader
+left the interrupt clock gated, like the existing VPU_CLKB check.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/media/amlogic,g12a-di.yaml       | 36 ++++++++----------
+ arch/arm64/boot/dts/amlogic/meson-gxm.dtsi    |  6 +--
+ .../platform/amlogic/meson-di/meson-di-core.c | 37 ++++++++++++-------
+ .../platform/amlogic/meson-di/meson-di-regs.h |  2 +
+ 4 files changed, 44 insertions(+), 37 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/media/amlogic,g12a-di.yaml b/Documentation/devicetree/bindings/media/amlogic,g12a-di.yaml
+index 2d429a034..e4f370b09 100644
+--- a/Documentation/devicetree/bindings/media/amlogic,g12a-di.yaml
++++ b/Documentation/devicetree/bindings/media/amlogic,g12a-di.yaml
+@@ -41,12 +41,14 @@ properties:
+       - const: post
+ 
+   clocks:
+-    minItems: 1
+-    maxItems: 2
++    items:
++      - description: deinterlacer core clock
++      - description: VPU interrupt clock
+ 
+   clock-names:
+-    minItems: 1
+-    maxItems: 2
++    items:
++      - const: vpu_clkb
++      - const: vpu_intr
+ 
+   power-domains:
+     maxItems: 1
+@@ -64,8 +66,6 @@ required:
+   - reg
+   - interrupts
+   - interrupt-names
+-  - clocks
+-  - clock-names
+   - power-domains
+   - amlogic,canvas
+ 
+@@ -76,31 +76,27 @@ allOf:
+           contains:
+             const: amlogic,gxm-di
+     then:
++      description:
++        The GX clock controller does not model VPU_CLKB, and the VPU
++        interrupt clock gate is shared with the video output, which on GX
++        does not reference it. The deinterlacer must not gate it, so it
++        takes no clocks; both are left running by the bootloader.
+       properties:
+         interrupts:
+           maxItems: 1
+         interrupt-names:
+           maxItems: 1
+-        clocks:
+-          items:
+-            - description: VPU interrupt clock
+-        clock-names:
+-          items:
+-            - const: vpu_intr
++        clocks: false
++        clock-names: false
+     else:
+       properties:
+         interrupts:
+           minItems: 2
+         interrupt-names:
+           minItems: 2
+-        clocks:
+-          items:
+-            - description: deinterlacer core clock
+-            - description: VPU interrupt clock
+-        clock-names:
+-          items:
+-            - const: vpu_clkb
+-            - const: vpu_intr
++      required:
++        - clocks
++        - clock-names
+ 
+   - if:
+       properties:
+diff --git a/arch/arm64/boot/dts/amlogic/meson-gxm.dtsi b/arch/arm64/boot/dts/amlogic/meson-gxm.dtsi
+index ddb5e8390..04b8aa7f1 100644
+--- a/arch/arm64/boot/dts/amlogic/meson-gxm.dtsi
++++ b/arch/arm64/boot/dts/amlogic/meson-gxm.dtsi
+@@ -280,15 +280,15 @@ &vdec {
+ 	 * through the VD1 interface of the display, so the m2m driver can
+ 	 * only run while the display is not showing a video plane; boards
+ 	 * enable it when that is acceptable. One interrupt (the vendor
+-	 * "de_irq") signals both stages.
++	 * "de_irq") signals both stages. No clocks: VPU_CLKB is not modelled
++	 * on GX, and gating the VPU interrupt clock, which the display uses
++	 * without referencing it, stops the display's vsync interrupt.
+ 	 */
+ 	di: video-deinterlacer@d0105c00 {
+ 		compatible = "amlogic,gxm-di";
+ 		reg = <0x0 0xd0105c00 0x0 0x8400>;
+ 		interrupts = <GIC_SPI 46 IRQ_TYPE_EDGE_RISING>;
+ 		interrupt-names = "pre";
+-		clocks = <&clkc CLKID_VPU_INTR>;
+-		clock-names = "vpu_intr";
+ 		power-domains = <&pwrc PWRC_GXBB_VPU_ID>;
+ 		amlogic,canvas = <&canvas>;
+ 		amlogic,hhi-sysctrl = <&sysctrl>;
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-core.c b/drivers/media/platform/amlogic/meson-di/meson-di-core.c
+index ac93d314e..6320ec39f 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-core.c
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-core.c
+@@ -788,30 +788,39 @@ static int meson_di_probe(struct platform_device *pdev)
+ 					     "failed to get HHI regmap\n");
+ 	}
+ 
+-	/* the GX clock controller does not model VPU_CLKB */
+-	if (di->data->gx)
+-		di->clkb = devm_clk_get_optional(dev, "vpu_clkb");
+-	else
++	/*
++	 * GX takes no clocks: its clock controller does not model VPU_CLKB,
++	 * and the VPU interrupt clock gate is shared with the display, which
++	 * on GX does not reference it. Gating it when the DI suspends stops
++	 * the display's vsync interrupt. Both are left on by the bootloader.
++	 */
++	if (!di->data->gx) {
+ 		di->clkb = devm_clk_get(dev, "vpu_clkb");
+-	if (IS_ERR(di->clkb))
+-		return dev_err_probe(dev, PTR_ERR(di->clkb),
+-				     "failed to get vpu_clkb\n");
+-
+-	di->intr = devm_clk_get(dev, "vpu_intr");
+-	if (IS_ERR(di->intr))
+-		return dev_err_probe(dev, PTR_ERR(di->intr),
+-				     "failed to get vpu_intr\n");
++		if (IS_ERR(di->clkb))
++			return dev_err_probe(dev, PTR_ERR(di->clkb),
++					     "failed to get vpu_clkb\n");
++
++		di->intr = devm_clk_get(dev, "vpu_intr");
++		if (IS_ERR(di->intr))
++			return dev_err_probe(dev, PTR_ERR(di->intr),
++					     "failed to get vpu_intr\n");
++	}
+ 
+ 	if (di->data->gx) {
+-		u32 clkb;
++		u32 clkb, gclk;
+ 
+-		/* left running by the bootloader; nothing here sets it up */
++		/* left running by the bootloader; nothing here sets them up */
+ 		ret = regmap_read(di->hhi, HHI_VPU_CLKB_CNTL, &clkb);
++		if (!ret)
++			ret = regmap_read(di->hhi, HHI_GCLK_MPEG2, &gclk);
+ 		if (ret)
+ 			return ret;
+ 		if (!(clkb & HHI_VPU_CLKB_EN))
+ 			return dev_err_probe(dev, -ENODEV,
+ 					     "VPU_CLKB is not running\n");
++		if (!(gclk & HHI_GCLK_MPEG2_VPU_INTR))
++			return dev_err_probe(dev, -ENODEV,
++					     "VPU interrupt clock is gated\n");
+ 	} else {
+ 		ret = clk_set_rate(di->clkb, MESON_DI_CLKB_RATE);
+ 		if (ret)
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-regs.h b/drivers/media/platform/amlogic/meson-di/meson-di-regs.h
+index 3f219fe54..6cd098a53 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-regs.h
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-regs.h
+@@ -287,6 +287,8 @@
+ /* HHI */
+ #define HHI_VPU_CLKB_CNTL		(0x83 << 2)
+ #define HHI_VPU_CLKB_EN			BIT(8)
++#define HHI_GCLK_MPEG2			(0x52 << 2)
++#define HHI_GCLK_MPEG2_VPU_INTR		BIT(25)
+ #define HHI_VPU_MEM_PD_DI_PRE		GENMASK(27, 26)
+ #define HHI_VPU_MEM_PD_REG0		(0x41 << 2)
+ #define HHI_VPU_MEM_PD_VD1		GENMASK(5, 4)
+-- 
+2.56.1
+
