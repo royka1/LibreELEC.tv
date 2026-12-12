@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: roy <397414+royka1@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 05:11:29 +0100
+Subject: [PATCH] media: amlogic: amvdec: refuse MPEG-4 VOLs with B-VOPs or GMC
+ on GXM
+
+Hardware testing of the MPEG-4 decoder showed two firmware limits:
+
+- every S(GMC)-VOP of an XviD GMC stream ends with MREG_BUFFEROUT 2
+  (more input wanted), as does
+- every B-VOP whose backward reference has not-coded macroblocks: a
+  640x480 clip with a static half fails all its 36 B-VOPs, the same clip
+  with motion everywhere decodes all of them (PSNR 51.7 dB against
+  FFmpeg); real XviD/DivX streams fail on most B-VOPs of static scenes.
+
+Settling time after the interrupt, the vendor reference assignment for
+I/P-VOPs, the scratch register DECODE_STOP_POS, taller canvases and a
+narrower VLD reset made no difference; the firmware saves its LMEM
+context after every picture and writes nothing beyond the vendor
+workspace size. The cause is not understood (see the engineering notes).
+
+Until it is, refuse at the VOL control what cannot be decoded: GMC, and
+B-VOPs unless the VOL rules them out (Simple object type or low_delay).
+FFmpeg offers the VOL when it sets up the hwaccel, so such streams are
+decoded in software from the start instead of showing corrupt B-VOPs.
+Simple-profile and low-delay streams keep hardware decoding.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/platform/amlogic/amvdec/amvdec.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/drivers/media/platform/amlogic/amvdec/amvdec.c b/drivers/media/platform/amlogic/amvdec/amvdec.c
+index a8fbb7027..a5dd3a9b4 100644
+--- a/drivers/media/platform/amlogic/amvdec/amvdec.c
++++ b/drivers/media/platform/amlogic/amvdec/amvdec.c
+@@ -1109,6 +1109,9 @@ static const struct v4l2_ctrl_ops vdec_vc1_ctrl_ops = {
+ 	.try_ctrl = vdec_vc1_try_ctrl,
+ };
+ 
++/* video_object_type_indication of the Simple Object Type (ISO/IEC 14496-2 Table 6-10) */
++#define MPEG4_VO_TYPE_SIMPLE	1
++
+ /* Refuse at the VOL what the firmware or the VOL synthesis cannot handle. */
+ static int vdec_mpeg4_try_ctrl(struct v4l2_ctrl *ctrl)
+ {
+@@ -1123,6 +1126,20 @@ static int vdec_mpeg4_try_ctrl(struct v4l2_ctrl *ctrl)
+ 	    vol->video_object_layer_width > fmt->max_width ||
+ 	    vol->video_object_layer_height > fmt->max_height)
+ 		return -EINVAL;
++	/*
++	 * The multi-instance XviD firmware fails every S(GMC)-VOP, and every
++	 * B-VOP whose co-located macroblock in the backward reference was
++	 * not coded (it runs out of input, MREG_BUFFEROUT 2); real streams
++	 * have such macroblocks in almost every P-VOP.  Refuse the VOLs that
++	 * can carry either, so that userspace decodes them in software: GMC,
++	 * and B-VOPs unless the VOL rules them out (Simple object type, or
++	 * low_delay).
++	 */
++	if (vol->sprite_enable == V4L2_MPEG4_SPRITE_GMC)
++		return -EINVAL;
++	if (vol->video_object_type_indication != MPEG4_VO_TYPE_SIMPLE &&
++	    !(vol->flags & V4L2_MPEG4_VOL_FLAG_LOW_DELAY))
++		return -EINVAL;
+ 	return 0;
+ }
+ 
+-- 
+2.56.1
+
