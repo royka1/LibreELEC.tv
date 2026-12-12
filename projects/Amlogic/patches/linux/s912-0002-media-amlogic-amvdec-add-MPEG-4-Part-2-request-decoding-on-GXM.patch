@@ -1,0 +1,1166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: roy <397414+royka1@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 03:16:59 +0100
+Subject: [PATCH] media: amlogic: amvdec: add MPEG-4 Part 2 request decoding on
+ GXM
+
+Decode MPEG-4 Part 2 Simple and Advanced Simple profile VOPs through the
+stateless MPEG4_SLICE format with the multi-instance XviD firmware
+(gxl_xvid_multi.bin, from the video_ucode.bin firmware pack) on VDEC_1.
+
+The register protocol is the one of the vendor vmpeg4_multi driver: the
+firmware decodes one frame based VOP from the VLD FIFO, which is the
+OUTPUT buffer, into REC_CANVAS_ADDR, predicts from MREG_REF0/MREG_REF1,
+and reports through MREG_BUFFEROUT.
+
+The firmware parses the VOL and VOP headers itself and derives the TRB and
+TRD of B-VOP direct mode from the reference VOPs it decoded before. So the
+firmware context (the VOL derived registers and the workspace) is carried
+from one request to the next as the vendor driver does between chunks, and
+a VOL synthesized from the V4L2 controls is prepended only when the context
+starts afresh: first VOP, new VOL or matrices, or after a failure. A debug
+message reports when the client's TRD/TRB cannot match what the firmware
+derives.
+
+Validation of the VOL refuses what the firmware or the synthesis cannot
+handle: short video header (no h263 multi-instance firmware is shipped),
+NEWPRED, reduced resolution VOPs, scalability, static sprites, complexity
+estimation, not 8 bit, and sizes above 1920x1088.
+
+A failed or timed out picture marks the request in error and resets the
+context.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../media/platform/amlogic/amvdec/Makefile    |   2 +-
+ .../media/platform/amlogic/amvdec/amvdec.c    |  39 ++
+ .../media/platform/amlogic/amvdec/amvdec.h    |   3 +
+ .../media/platform/amlogic/amvdec/amvdec_1.c  |   1 +
+ .../platform/amlogic/amvdec/amvdec_helpers.c  |   1 +
+ .../platform/amlogic/amvdec/amvdec_platform.c |  20 +
+ .../platform/amlogic/amvdec/codec_mpeg4.c     | 553 ++++++++++++++++++
+ .../platform/amlogic/amvdec/codec_mpeg4.h     |  19 +
+ .../amlogic/amvdec/codec_mpeg4_synth.h        | 232 ++++++++
+ .../media/platform/amlogic/amvdec/dos_regs.h  |   6 +
+ .../media/platform/amlogic/amvdec/esparser.c  |  63 ++
+ 11 files changed, 938 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/media/platform/amlogic/amvdec/codec_mpeg4.c
+ create mode 100644 drivers/media/platform/amlogic/amvdec/codec_mpeg4.h
+ create mode 100644 drivers/media/platform/amlogic/amvdec/codec_mpeg4_synth.h
+
+diff --git a/drivers/media/platform/amlogic/amvdec/Makefile b/drivers/media/platform/amlogic/amvdec/Makefile
+index dc476d864..fd0b8cf35 100644
+--- a/drivers/media/platform/amlogic/amvdec/Makefile
++++ b/drivers/media/platform/amlogic/amvdec/Makefile
+@@ -3,7 +3,7 @@
+ 
+ meson-amvdec-objs = esparser.o amvdec.o amvdec_helpers.o amvdec_platform.o
+ meson-amvdec-objs += amvdec_1.o amvdec_hevc.o
+-meson-amvdec-objs += codec_mpeg12.o
++meson-amvdec-objs += codec_mpeg12.o codec_mpeg4.o
+ meson-amvdec-objs += codec_vc1.o codec_av1.o
+ meson-amvdec-objs += codec_h264.o codec_hevc_common.o codec_vp9.o codec_hevc.o
+ meson-amvdec-objs += amvdec_tee.o
+diff --git a/drivers/media/platform/amlogic/amvdec/amvdec.c b/drivers/media/platform/amlogic/amvdec/amvdec.c
+index e092e8714..a8fbb7027 100644
+--- a/drivers/media/platform/amlogic/amvdec/amvdec.c
++++ b/drivers/media/platform/amlogic/amvdec/amvdec.c
+@@ -31,6 +31,7 @@
+ #include "codec_hevc_synth.h"
+ #include "codec_h264_synth.h"
+ #include "codec_mpeg12_synth.h"
++#include "codec_mpeg4_synth.h"
+ #include "esparser.h"
+ #include "amvdec_helpers.h"
+ 
+@@ -1108,6 +1109,27 @@ static const struct v4l2_ctrl_ops vdec_vc1_ctrl_ops = {
+ 	.try_ctrl = vdec_vc1_try_ctrl,
+ };
+ 
++/* Refuse at the VOL what the firmware or the VOL synthesis cannot handle. */
++static int vdec_mpeg4_try_ctrl(struct v4l2_ctrl *ctrl)
++{
++	const struct v4l2_ctrl_mpeg4_vol *vol = ctrl->p_new.p_mpeg4_vol;
++	const struct amvdec_format *fmt =
++		vdec_format_by_pixfmt(vdec_ctrl_session(ctrl)->core,
++				      V4L2_PIX_FMT_MPEG4_SLICE);
++
++	if (ctrl->id != V4L2_CID_STATELESS_MPEG4_VOL)
++		return 0;
++	if (!fmt || mpeg4_vol_validate(vol) ||
++	    vol->video_object_layer_width > fmt->max_width ||
++	    vol->video_object_layer_height > fmt->max_height)
++		return -EINVAL;
++	return 0;
++}
++
++static const struct v4l2_ctrl_ops vdec_mpeg4_ctrl_ops = {
++	.try_ctrl = vdec_mpeg4_try_ctrl,
++};
++
+ static int vdec_vp9_try_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	const struct v4l2_ctrl_vp9_frame *frame = ctrl->p_new.p_vp9_frame;
+@@ -1319,6 +1341,23 @@ static int vdec_init_ctrls(struct amvdec_session *sess)
+ 			v4l2_ctrl_new_custom(ctrl_handler, &av1_ctrls[i], NULL);
+ 	}
+ 
++	if (vdec_format_by_pixfmt(sess->core, V4L2_PIX_FMT_MPEG4_SLICE)) {
++		static const struct v4l2_ctrl_config mpeg4_ctrls[] = {
++			{
++				.id = V4L2_CID_STATELESS_MPEG4_VOL,
++				.ops = &vdec_mpeg4_ctrl_ops,
++			}, {
++				.id = V4L2_CID_STATELESS_MPEG4_VOP,
++			}, {
++				.id = V4L2_CID_STATELESS_MPEG4_QUANTISATION,
++			},
++		};
++		unsigned int i;
++
++		for (i = 0; i < ARRAY_SIZE(mpeg4_ctrls); i++)
++			v4l2_ctrl_new_custom(ctrl_handler, &mpeg4_ctrls[i], NULL);
++	}
++
+ 	if (vdec_format_by_pixfmt(sess->core, V4L2_PIX_FMT_VC1_SLICE)) {
+ 		static const struct v4l2_ctrl_config vc1_ctrls[] = {
+ 			{
+diff --git a/drivers/media/platform/amlogic/amvdec/amvdec.h b/drivers/media/platform/amlogic/amvdec/amvdec.h
+index b01e8cb3e..083f9c38b 100644
+--- a/drivers/media/platform/amlogic/amvdec/amvdec.h
++++ b/drivers/media/platform/amlogic/amvdec/amvdec.h
+@@ -295,6 +295,9 @@ struct amvdec_feed_scratch {
+ 	struct v4l2_ctrl_mpeg2_picture mpeg2_pic;
+ 	struct v4l2_ctrl_mpeg2_picture mpeg2_job_pic;
+ 	struct v4l2_ctrl_mpeg2_quantisation mpeg2_quant;
++	struct v4l2_ctrl_mpeg4_vol mpeg4_vol;
++	struct v4l2_ctrl_mpeg4_vop mpeg4_vop;
++	struct v4l2_ctrl_mpeg4_quantisation mpeg4_quant;
+ 	u8 headers[512];
+ };
+ 
+diff --git a/drivers/media/platform/amlogic/amvdec/amvdec_1.c b/drivers/media/platform/amlogic/amvdec/amvdec_1.c
+index 321d54195..185a34178 100644
+--- a/drivers/media/platform/amlogic/amvdec/amvdec_1.c
++++ b/drivers/media/platform/amlogic/amvdec/amvdec_1.c
+@@ -419,6 +419,7 @@ static int amvdec_1_start(struct amvdec_session *sess)
+ 	 * and decoder context.
+ 	 */
+ 	if (sess->fmt_out->pixfmt != V4L2_PIX_FMT_MPEG2_SLICE &&
++	    sess->fmt_out->pixfmt != V4L2_PIX_FMT_MPEG4_SLICE &&
+ 	    sess->fmt_out->pixfmt != V4L2_PIX_FMT_VC1_SLICE &&
+ 	    !codec_ops->direct_input) {
+ 		meson_amvdec_write_dos(core, MPSR, 1);
+diff --git a/drivers/media/platform/amlogic/amvdec/amvdec_helpers.c b/drivers/media/platform/amlogic/amvdec/amvdec_helpers.c
+index a182044b3..4af4ebcd0 100644
+--- a/drivers/media/platform/amlogic/amvdec/amvdec_helpers.c
++++ b/drivers/media/platform/amlogic/amvdec/amvdec_helpers.c
+@@ -804,6 +804,7 @@ bool meson_amvdec_request_jobs(struct amvdec_session *sess)
+ 	       sess->fmt_out->pixfmt == V4L2_PIX_FMT_VP9_FRAME ||
+ 	       sess->fmt_out->pixfmt == V4L2_PIX_FMT_AV1_FRAME ||
+ 	       sess->fmt_out->pixfmt == V4L2_PIX_FMT_MPEG2_SLICE ||
++	       sess->fmt_out->pixfmt == V4L2_PIX_FMT_MPEG4_SLICE ||
+ 	       sess->fmt_out->pixfmt == V4L2_PIX_FMT_VC1_SLICE;
+ }
+ 
+diff --git a/drivers/media/platform/amlogic/amvdec/amvdec_platform.c b/drivers/media/platform/amlogic/amvdec/amvdec_platform.c
+index 7cefcd279..e09503e70 100644
+--- a/drivers/media/platform/amlogic/amvdec/amvdec_platform.c
++++ b/drivers/media/platform/amlogic/amvdec/amvdec_platform.c
+@@ -14,6 +14,7 @@
+ #include "amvdec_hevc.h"
+ #include "codec_av1.h"
+ #include "codec_mpeg12.h"
++#include "codec_mpeg4.h"
+ #include "codec_vc1.h"
+ #include "codec_h264.h"
+ #include "codec_hevc.h"
+@@ -306,6 +307,24 @@ static const struct amvdec_format amvdec_formats_gxm[] = {
+ 		.firmware_path = "amrisc/amrisc_vc1.bin",
+ 		.pixfmts_cap = { V4L2_PIX_FMT_NV12M, 0 },
+ 		.flags = V4L2_FMT_FLAG_COMPRESSED,
++	}, {
++		.pixfmt = V4L2_PIX_FMT_MPEG4_SLICE,
++		.profile_ctrl = V4L2_CID_MPEG_VIDEO_MPEG4_PROFILE,
++		.default_profile = V4L2_MPEG_VIDEO_MPEG4_PROFILE_ADVANCED_SIMPLE,
++		.profiles = BIT(V4L2_MPEG_VIDEO_MPEG4_PROFILE_SIMPLE) |
++			    BIT(V4L2_MPEG_VIDEO_MPEG4_PROFILE_ADVANCED_SIMPLE),
++		.level_ctrl = V4L2_CID_MPEG_VIDEO_MPEG4_LEVEL,
++		.default_level = V4L2_MPEG_VIDEO_MPEG4_LEVEL_5,
++		.max_level = V4L2_MPEG_VIDEO_MPEG4_LEVEL_5,
++		.min_buffers = 4,
++		.max_buffers = 24,
++		.max_width = 1920,
++		.max_height = 1088,
++		.vdec_ops = &meson_amvdec_1_ops,
++		.codec_ops = &meson_amvdec_codec_mpeg4_ops,
++		.firmware_path = "meson/vdec/gxl_xvid_multi.bin",
++		.pixfmts_cap = { V4L2_PIX_FMT_NV12M, 0 },
++		.flags = V4L2_FMT_FLAG_COMPRESSED,
+ 	}, {
+ 		.pixfmt = V4L2_PIX_FMT_VP9_FRAME,
+ 		.profile_ctrl = V4L2_CID_MPEG_VIDEO_VP9_PROFILE,
+@@ -631,6 +650,7 @@ MODULE_FIRMWARE("meson/vdec/gxl_h264_multi.bin");
+ MODULE_FIRMWARE("meson/vdec/gxl_hevc.bin");
+ MODULE_FIRMWARE("meson/vdec/gxl_vp9.bin");
+ MODULE_FIRMWARE("meson/vdec/gxl_mpeg12_multi.bin");
++MODULE_FIRMWARE("meson/vdec/gxl_xvid_multi.bin");
+ MODULE_FIRMWARE("meson/vdec/gxm_h264_multi.bin");
+ MODULE_FIRMWARE("meson/vdec/sm1_h264_multi.bin");
+ MODULE_FIRMWARE("meson/vdec/sm1_hevc_mmu.bin");
+diff --git a/drivers/media/platform/amlogic/amvdec/codec_mpeg4.c b/drivers/media/platform/amlogic/amvdec/codec_mpeg4.c
+new file mode 100644
+index 000000000..48caed0ad
+--- /dev/null
++++ b/drivers/media/platform/amlogic/amvdec/codec_mpeg4.c
+@@ -0,0 +1,553 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * MPEG-4 Part 2 request decoding with the multi-instance firmware.
++ *
++ * The register protocol is the one of the Amlogic vmpeg4_multi driver: the
++ * firmware decodes one frame-based VOP from the VLD FIFO into
++ * REC_CANVAS_ADDR, predicting from the canvases in MREG_REF0/MREG_REF1, and
++ * reports through MREG_BUFFEROUT.  It parses the VOL and VOP headers itself
++ * and keeps per-stream state (the VOL derived registers below and the
++ * workspace) from one VOP to the next.  B-VOP direct mode depends on that
++ * state: the firmware derives TRB/TRD from the time stamps of the reference
++ * VOPs it decoded before.  So every VOP of the stream goes through the
++ * firmware in decoding order, and the context is only reset, with a VOL
++ * synthesized from the request controls ahead of the VOP, at the start of the
++ * stream, when the VOL changes, or after a failed picture.
++ */
++
++#include <linux/iopoll.h>
++#include <linux/workqueue.h>
++#include <media/v4l2-mem2mem.h>
++#include <media/videobuf2-dma-contig.h>
++
++#include "amvdec_helpers.h"
++#include "codec_mpeg4.h"
++#include "codec_mpeg4_synth.h"
++#include "dos_regs.h"
++
++/* Workspace: LMEM swap at 0, quantiser matrix at 0x800, DC/AC at 0x1000. */
++#define MPEG4_WORKSPACE_SIZE	(12 * SZ_64K)
++#define MPEG4_WORKSPACE_ALIGN	SZ_4K
++#define MPEG4_PADDING		SZ_1K
++#define MPEG4_FIFO_ALIGN	8
++#define MPEG4_TIMEOUT_MS	500
++
++/* firmware protocol registers */
++#define MREG_REF0		AV_SCRATCH_1
++#define MREG_REF1		AV_SCRATCH_2
++#define MP4_RATE		AV_SCRATCH_3
++#define MP4_ERR_COUNT		AV_SCRATCH_6
++#define MP4_PIC_WH		AV_SCRATCH_7
++#define MREG_INPUT		AV_SCRATCH_8
++#define MREG_BUFFEROUT		AV_SCRATCH_9
++#define MP4_NOT_CODED_CNT	AV_SCRATCH_A
++#define MP4_VOP_TIME_INC	AV_SCRATCH_B
++#define MP4_SYS_RATE		AV_SCRATCH_E
++#define MEM_OFFSET_REG		AV_SCRATCH_F
++#define DECODE_STOP_POS		AV_SCRATCH_K
++
++/* MREG_INPUT: [2:0] start byte offset, [6] restore context, [7] frame based */
++#define MPEG4_INPUT_CTX_VALID	BIT(6)
++#define MPEG4_INPUT_FRAME	BIT(7)
++
++/* MREG_BUFFEROUT: 2 asks for more input, else [5:3] is the coding type */
++#define MPEG4_NEED_DATA		2
++#define MPEG4_PIC_TYPE(reg)	(((reg) >> 3) & 7)
++
++/* MDEC_PIC_DC_THRESH value of the vendor driver */
++#define MPEG4_PIC_DC_THRESH	0x404038aa
++
++/* Y, U and V canvas indexes of a canvas spec */
++#define MPEG4_CANVAS_MASK	GENMASK(23, 0)
++
++/* MP4_SYS_RATE is a frame duration in 1/96000 s */
++#define MPEG4_DURATION_UNIT	96000
++
++struct codec_mpeg4_ctx_regs {
++	u32 mpeg1_2;
++	u32 vcop_ctrl;
++	u32 pic_head_info;
++	u32 slice_qp;
++	u32 pic_wh;
++	u32 mb_info;
++	u32 dc_ac_ctrl;
++	u32 iqidct_control;
++	u32 resync_marker_length;
++	u32 rv_ai_mb_count;
++};
++
++struct codec_mpeg4 {
++	struct amvdec_session *sess;
++	void *workspace_vaddr;
++	dma_addr_t workspace_paddr;
++	u32 canvas_spec[VB2_MAX_FRAME];
++
++	/* The firmware context of the stream, see the top of the file. */
++	bool ctx_valid;
++	struct codec_mpeg4_ctx_regs regs;
++	struct v4l2_ctrl_mpeg4_vol vol;
++	struct v4l2_ctrl_mpeg4_quantisation quant;
++	u8 headers[MPEG4_SYNTH_MAX_HEADERS];
++
++	/*
++	 * The VOP times the firmware has seen since its context started, to
++	 * tell when the TRD/TRB it derives for direct mode cannot be those of
++	 * the client: when the client accounts for VOPs (not coded ones) the
++	 * firmware is never given.
++	 */
++	unsigned int refs_seen;
++	u32 time_base;
++	u32 last_time_base;
++	s64 last_non_b_time;
++	s64 pp_time;
++
++	/* The picture being decoded */
++	u32 seq;
++	u32 rec;
++	u8 coding_type;
++	atomic_t busy;
++	struct delayed_work timeout;
++};
++
++static void codec_mpeg4_timeout(struct work_struct *work);
++
++static int codec_mpeg4_start(struct amvdec_session *sess)
++{
++	struct amvdec_core *core = sess->core;
++	struct codec_mpeg4 *m;
++
++	m = kzalloc_obj(*m);
++	if (!m)
++		return -ENOMEM;
++	m->sess = sess;
++	INIT_DELAYED_WORK(&m->timeout, codec_mpeg4_timeout);
++	m->workspace_vaddr = dma_alloc_coherent(core->dev, MPEG4_WORKSPACE_SIZE,
++						&m->workspace_paddr,
++						GFP_KERNEL);
++	if (!m->workspace_vaddr) {
++		kfree(m);
++		return -ENOMEM;
++	}
++	/* The DC/AC prediction buffer at +0x1000 must be 4 KiB aligned. */
++	if (!IS_ALIGNED(m->workspace_paddr, MPEG4_WORKSPACE_ALIGN) ||
++	    m->workspace_paddr > U32_MAX - MPEG4_WORKSPACE_SIZE) {
++		dma_free_coherent(core->dev, MPEG4_WORKSPACE_SIZE,
++				  m->workspace_vaddr, m->workspace_paddr);
++		kfree(m);
++		return -ENOMEM;
++	}
++	/* The vendor driver clears it before the first picture. */
++	memset(m->workspace_vaddr, 0, MPEG4_WORKSPACE_SIZE);
++
++	sess->priv = m;
++	return 0;
++}
++
++static int codec_mpeg4_stop(struct amvdec_session *sess)
++{
++	struct codec_mpeg4 *m = sess->priv;
++	struct amvdec_core *core = sess->core;
++
++	if (!m)
++		return 0;
++	cancel_delayed_work_sync(&m->timeout);
++	dma_free_coherent(core->dev, MPEG4_WORKSPACE_SIZE, m->workspace_vaddr,
++			  m->workspace_paddr);
++	return 0;
++}
++
++/* Before VDEC_1 is stopped: no timeout may touch the core after this. */
++static void codec_mpeg4_pre_stop(struct amvdec_session *sess)
++{
++	struct codec_mpeg4 *m = sess->priv;
++
++	if (!m)
++		return;
++	atomic_set(&m->busy, 0);
++	cancel_delayed_work_sync(&m->timeout);
++}
++
++static int codec_mpeg4_canvas(struct amvdec_session *sess,
++			      struct vb2_buffer *vb, u32 *spec)
++{
++	struct codec_mpeg4 *m = sess->priv;
++	int ret;
++
++	if (vb->index >= VB2_MAX_FRAME)
++		return -EINVAL;
++	ret = meson_amvdec_canvas_nv12m_spec(sess, vb, ALIGN(sess->width, 64),
++					     ALIGN(sess->height, 32),
++					     &m->canvas_spec[vb->index]);
++	if (!ret)
++		*spec = m->canvas_spec[vb->index];
++	return ret;
++}
++
++/* Stop the processors and wait for their DMA engines; may sleep. */
++static void codec_mpeg4_halt(struct amvdec_core *core)
++{
++	u32 val;
++
++	meson_amvdec_write_dos(core, MPSR, 0);
++	meson_amvdec_write_dos(core, CPSR, 0);
++	readl_poll_timeout(core->dos_base + IMEM_DMA_CTRL, val,
++			   !(val & BIT(15)), 2, 10000);
++	readl_poll_timeout(core->dos_base + LMEM_DMA_CTRL, val,
++			   !(val & BIT(15)), 2, 10000);
++}
++
++/* The VLD FIFO is the OUTPUT buffer itself, as in vmpeg4_prepare_input(). */
++static void codec_mpeg4_input(struct amvdec_core *core, dma_addr_t src,
++			      u32 fifo_size, u32 payload)
++{
++	meson_amvdec_write_dos(core, VLD_MEM_VIFIFO_CONTROL, 0);
++	meson_amvdec_write_dos(core, DOS_SW_RESET0, BIT(5) | BIT(4) | BIT(3));
++	meson_amvdec_write_dos(core, DOS_SW_RESET0, 0);
++	meson_amvdec_write_dos(core, POWER_CTL_VLD, BIT(4));
++
++	meson_amvdec_write_dos(core, VLD_MEM_VIFIFO_START_PTR, src);
++	meson_amvdec_write_dos(core, VLD_MEM_VIFIFO_END_PTR,
++			       src + fifo_size - MPEG4_FIFO_ALIGN);
++	meson_amvdec_write_dos(core, VLD_MEM_VIFIFO_CURR_PTR, src);
++	meson_amvdec_write_dos(core, VLD_MEM_VIFIFO_CONTROL, 1);
++	meson_amvdec_write_dos(core, VLD_MEM_VIFIFO_CONTROL, 0);
++	meson_amvdec_write_dos(core, VLD_MEM_VIFIFO_BUF_CNTL, 2);
++	meson_amvdec_write_dos(core, VLD_MEM_VIFIFO_RP, src);
++	meson_amvdec_write_dos(core, VLD_MEM_VIFIFO_WP,
++			       round_down(src + payload + MPEG4_PADDING,
++					  MPEG4_FIFO_ALIGN));
++	meson_amvdec_write_dos(core, VLD_MEM_VIFIFO_BUF_CNTL, 3);
++	meson_amvdec_write_dos(core, VLD_MEM_VIFIFO_BUF_CNTL, 2);
++	meson_amvdec_write_dos(core, VLD_MEM_VIFIFO_CONTROL,
++			       (0x11 << 16) | BIT(10) | (7 << 3));
++}
++
++static void codec_mpeg4_save_ctx(struct codec_mpeg4 *m)
++{
++	struct amvdec_core *core = m->sess->core;
++	struct codec_mpeg4_ctx_regs *r = &m->regs;
++
++	r->mpeg1_2 = meson_amvdec_read_dos(core, MPEG1_2_REG);
++	r->vcop_ctrl = meson_amvdec_read_dos(core, VCOP_CTRL_REG);
++	r->pic_head_info = meson_amvdec_read_dos(core, PIC_HEAD_INFO);
++	r->slice_qp = meson_amvdec_read_dos(core, SLICE_QP);
++	r->pic_wh = meson_amvdec_read_dos(core, MP4_PIC_WH);
++	r->mb_info = meson_amvdec_read_dos(core, MB_INFO);
++	r->dc_ac_ctrl = meson_amvdec_read_dos(core, DC_AC_CTRL);
++	r->iqidct_control = meson_amvdec_read_dos(core, IQIDCT_CONTROL);
++	r->resync_marker_length =
++		meson_amvdec_read_dos(core, RESYNC_MARKER_LENGTH);
++	r->rv_ai_mb_count = meson_amvdec_read_dos(core, RV_AI_MB_COUNT);
++}
++
++/* As vmpeg4_hw_ctx_restore(): a fresh context starts from zero. */
++static void codec_mpeg4_restore_ctx(struct codec_mpeg4 *m,
++				    const struct v4l2_ctrl_mpeg4_vol *vol)
++{
++	struct amvdec_core *core = m->sess->core;
++	struct codec_mpeg4_ctx_regs *r = &m->regs;
++	u32 rate = 0;
++
++	if (!m->ctx_valid) {
++		memset(r, 0, sizeof(*r));
++		r->mpeg1_2 = 1;
++		r->pic_wh = vol->video_object_layer_width << 16 |
++			    vol->video_object_layer_height;
++	}
++	if (vol->flags & V4L2_MPEG4_VOL_FLAG_FIXED_VOP_RATE)
++		rate = (u64)vol->fixed_vop_time_increment * MPEG4_DURATION_UNIT /
++		       vol->vop_time_increment_resolution;
++
++	meson_amvdec_write_dos(core, MP4_PIC_WH, r->pic_wh);
++	meson_amvdec_write_dos(core, MP4_SYS_RATE, rate);
++	if (m->ctx_valid) {
++		meson_amvdec_write_dos(core, DC_AC_CTRL, r->dc_ac_ctrl);
++		meson_amvdec_write_dos(core, IQIDCT_CONTROL, r->iqidct_control);
++		meson_amvdec_write_dos(core, RESYNC_MARKER_LENGTH,
++				       r->resync_marker_length);
++		meson_amvdec_write_dos(core, RV_AI_MB_COUNT, r->rv_ai_mb_count);
++	}
++	meson_amvdec_write_dos(core, MPEG1_2_REG, r->mpeg1_2);
++	meson_amvdec_write_dos(core, VCOP_CTRL_REG, r->vcop_ctrl);
++	meson_amvdec_write_dos(core, PIC_HEAD_INFO, r->pic_head_info);
++	meson_amvdec_write_dos(core, SLICE_QP, r->slice_qp);
++	meson_amvdec_write_dos(core, MB_INFO, r->mb_info);
++}
++
++/* As the decoding process of ISO/IEC 14496-2 7.7.2.1, in VOP time ticks */
++static void codec_mpeg4_track_time(struct codec_mpeg4 *m,
++				   const struct v4l2_ctrl_mpeg4_vol *vol,
++				   const struct v4l2_ctrl_mpeg4_vop *vop)
++{
++	u32 res = vol->vop_time_increment_resolution;
++	s64 time, pb_time;
++
++	if (!m->ctx_valid)
++		m->refs_seen = 0;
++	if (vop->vop_coding_type != V4L2_MPEG4_VOP_CODING_TYPE_B) {
++		m->last_time_base = m->time_base;
++		m->time_base += vop->modulo_time_base;
++		time = (s64)m->time_base * res + vop->vop_time_increment;
++		m->pp_time = time - m->last_non_b_time;
++		m->last_non_b_time = time;
++		if (m->refs_seen < 2)
++			m->refs_seen++;
++		return;
++	}
++	if (m->refs_seen < 2 || vol->flags & V4L2_MPEG4_VOL_FLAG_INTERLACED)
++		return;
++	time = ((s64)m->last_time_base + vop->modulo_time_base) * res +
++	       vop->vop_time_increment;
++	pb_time = m->pp_time - (m->last_non_b_time - time);
++	if (m->pp_time != vop->trd || pb_time != vop->trb)
++		dev_dbg_ratelimited(m->sess->core->dev,
++				    "mpeg4: B-VOP %u direct mode TRD/TRB %lld/%lld, client %u/%u\n",
++				    m->seq, m->pp_time, pb_time, vop->trd,
++				    vop->trb);
++}
++
++/*
++ * Prepend the VOL when the firmware context has to start afresh: first
++ * picture, a new VOL or new matrices, or a previous failure.
++ */
++static int codec_mpeg4_prepend_vol(struct codec_mpeg4 *m, struct vb2_buffer *vb,
++				   const struct v4l2_ctrl_mpeg4_vol *vol,
++				   const struct v4l2_ctrl_mpeg4_quantisation *quant,
++				   u32 room)
++{
++	bool quant_type = vol->flags & V4L2_MPEG4_VOL_FLAG_QUANT_TYPE;
++	u32 payload = vb2_get_plane_payload(vb, 0);
++	u8 *data = vb2_plane_vaddr(vb, 0);
++	int len;
++
++	if (m->ctx_valid && !memcmp(&m->vol, vol, sizeof(*vol)) &&
++	    (!quant_type || !memcmp(&m->quant, quant, sizeof(*quant))))
++		return 0;
++
++	len = mpeg4_synth_vol(vol, quant, m->headers, sizeof(m->headers));
++	if (len < 0)
++		return len;
++	if (payload + len > room)
++		return -ENOSPC;
++	memmove(data + len, data, payload);
++	memcpy(data, m->headers, len);
++	vb2_set_plane_payload(vb, 0, payload + len);
++
++	m->ctx_valid = false;
++	m->vol = *vol;
++	if (quant_type)
++		m->quant = *quant;
++	return 0;
++}
++
++/*
++ * Decode one VOP.  @vb holds it from its start code; the destination and the
++ * resolved references are those of the request job.
++ */
++int meson_amvdec_codec_mpeg4_feed(struct amvdec_session *sess,
++				  struct vb2_buffer *vb,
++				  const struct v4l2_ctrl_mpeg4_vol *vol,
++				  const struct v4l2_ctrl_mpeg4_vop *vop,
++				  const struct v4l2_ctrl_mpeg4_quantisation *quant)
++{
++	struct codec_mpeg4 *m = sess->priv;
++	struct amvdec_core *core = sess->core;
++	dma_addr_t src = vb2_dma_contig_plane_dma_addr(vb, 0);
++	u32 fifo_size = round_down(vb2_plane_size(vb, 0), MPEG4_FIFO_ALIGN);
++	u8 *data = vb2_plane_vaddr(vb, 0);
++	struct vb2_buffer *dst, *fwd, *bwd;
++	u32 payload, ref0, ref1, input;
++	int ret;
++
++	if (!m || !data || !sess->request_job.dst || atomic_read(&m->busy))
++		return -EINVAL;
++	if (fifo_size <= MPEG4_PADDING || !IS_ALIGNED(src, MPEG4_FIFO_ALIGN))
++		return -EINVAL;
++
++	payload = vb2_get_plane_payload(vb, 0);
++	if (payload < 4 || data[0] || data[1] || data[2] != 1 ||
++	    data[3] != MPEG4_SC_VOP)
++		return -EINVAL;
++	if (vop->vop_coding_type == V4L2_MPEG4_VOP_CODING_TYPE_S &&
++	    vol->sprite_enable != V4L2_MPEG4_SPRITE_GMC)
++		return -EINVAL;
++
++	dst = &sess->request_job.dst->vb2_buf;
++	fwd = sess->request_job.refs[0];
++	bwd = sess->request_job.refs[1];
++	ret = codec_mpeg4_canvas(sess, dst, &m->rec);
++	if (ret)
++		return ret;
++	/*
++	 * As update_ref() of the vendor driver: REF1 is the most recent
++	 * reference, which a P-VOP or S-VOP predicts from, and REF0 the one
++	 * before it, the forward reference of a B-VOP.  Unused roles still
++	 * get a valid, owned surface.
++	 */
++	switch (vop->vop_coding_type) {
++	case V4L2_MPEG4_VOP_CODING_TYPE_I:
++		ref0 = m->rec;
++		ref1 = m->rec;
++		break;
++	case V4L2_MPEG4_VOP_CODING_TYPE_P:
++	case V4L2_MPEG4_VOP_CODING_TYPE_S:
++		if (!fwd || fwd == dst)
++			return -ENOENT;
++		ret = codec_mpeg4_canvas(sess, fwd, &ref1);
++		if (ret)
++			return ret;
++		ref0 = ref1;
++		break;
++	case V4L2_MPEG4_VOP_CODING_TYPE_B:
++		if (!fwd || !bwd || fwd == dst || bwd == dst)
++			return -ENOENT;
++		ret = codec_mpeg4_canvas(sess, fwd, &ref0);
++		if (!ret)
++			ret = codec_mpeg4_canvas(sess, bwd, &ref1);
++		if (ret)
++			return ret;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	/* Last check: this may reset the firmware context. */
++	ret = codec_mpeg4_prepend_vol(m, vb, vol, quant,
++				      fifo_size - MPEG4_PADDING);
++	if (ret)
++		return ret;
++	payload = vb2_get_plane_payload(vb, 0);
++	if (payload >= fifo_size - MPEG4_PADDING)
++		return -ENOSPC;
++
++	/* The engine reads ahead of the VOP; the vendor pads with zeros. */
++	memset(data + payload, 0, MPEG4_PADDING);
++	dma_sync_single_for_device(core->dev, src, payload + MPEG4_PADDING,
++				   DMA_TO_DEVICE);
++
++	codec_mpeg4_halt(core);
++	codec_mpeg4_input(core, src, fifo_size, payload);
++
++	meson_amvdec_write_dos(core, MREG_REF0, ref0);
++	meson_amvdec_write_dos(core, MREG_REF1, ref1);
++	meson_amvdec_write_dos(core, REC_CANVAS_ADDR, m->rec);
++	meson_amvdec_write_dos(core, ANC2_CANVAS_ADDR, m->rec);
++	meson_amvdec_write_dos(core, MEM_OFFSET_REG, m->workspace_paddr);
++	/* No PSCALE: the hardware is shared with the other formats. */
++	meson_amvdec_write_dos(core, PSCALE_CTRL, 0);
++	meson_amvdec_write_dos(core, MREG_BUFFEROUT, 0);
++	meson_amvdec_write_dos(core, MP4_NOT_CODED_CNT, 0);
++	meson_amvdec_write_dos(core, DECODE_STOP_POS, 0);
++	if (sess->pixfmt_cap == V4L2_PIX_FMT_NV12M)
++		meson_amvdec_write_dos_bits(core, MDEC_PIC_DC_CTRL, BIT(17));
++	meson_amvdec_write_dos(core, MDEC_PIC_DC_THRESH, MPEG4_PIC_DC_THRESH);
++	codec_mpeg4_restore_ctx(m, vol);
++
++	/* Frame based input starting at byte 0 of the FIFO. */
++	input = MPEG4_INPUT_FRAME;
++	if (m->ctx_valid)
++		input |= MPEG4_INPUT_CTX_VALID;
++	meson_amvdec_write_dos(core, MREG_INPUT, input);
++	meson_amvdec_write_dos(core, VIFF_BIT_CNT, payload * 8);
++
++	meson_amvdec_write_dos(core, ASSIST_MBOX1_CLR_REG, 1);
++	meson_amvdec_write_dos(core, ASSIST_MBOX1_MASK, 1);
++	meson_amvdec_write_dos_bits(core, VLD_MEM_VIFIFO_CONTROL, 0x6);
++
++	m->seq++;
++	m->coding_type = vop->vop_coding_type;
++	codec_mpeg4_track_time(m, vol, vop);
++	dev_dbg(core->dev,
++		"mpeg4: feed %u type=%u payload=%u ctx=%d rec=%06x ref0=%06x ref1=%06x dst=%u\n",
++		m->seq, m->coding_type, payload, m->ctx_valid, m->rec, ref0,
++		ref1, dst->index);
++
++	atomic_set(&m->busy, 1);
++	schedule_delayed_work(&m->timeout, msecs_to_jiffies(MPEG4_TIMEOUT_MS));
++
++	/* Order every store above before the processors are released. */
++	dma_wmb();
++	meson_amvdec_write_dos(core, DOS_SW_RESET0, BIT(12) | BIT(11));
++	meson_amvdec_write_dos(core, DOS_SW_RESET0, 0);
++	meson_amvdec_read_dos(core, DOS_SW_RESET0);
++	meson_amvdec_write_dos(core, MPSR, 1);
++	return 0;
++}
++
++static void codec_mpeg4_done(struct codec_mpeg4 *m, bool error)
++{
++	struct amvdec_session *sess = m->sess;
++
++	if (error) {
++		/* Start the next picture with a fresh context and a VOL. */
++		m->ctx_valid = false;
++		sess->request_job.error = true;
++	}
++	meson_amvdec_request_signal(sess, sess->request_job.dst);
++}
++
++static void codec_mpeg4_timeout(struct work_struct *work)
++{
++	struct codec_mpeg4 *m = container_of(to_delayed_work(work),
++					     struct codec_mpeg4, timeout);
++	struct amvdec_core *core = m->sess->core;
++
++	if (!atomic_xchg(&m->busy, 0))
++		return;
++	dev_warn(core->dev,
++		 "mpeg4: picture %u timed out, bufferout %x level %x bitcnt %x\n",
++		 m->seq, meson_amvdec_read_dos(core, MREG_BUFFEROUT),
++		 meson_amvdec_read_dos(core, VLD_MEM_VIFIFO_LEVEL),
++		 meson_amvdec_read_dos(core, VIFF_BIT_CNT));
++	codec_mpeg4_halt(core);
++	codec_mpeg4_done(m, true);
++}
++
++static irqreturn_t codec_mpeg4_isr(struct amvdec_session *sess)
++{
++	return IRQ_WAKE_THREAD;
++}
++
++static irqreturn_t codec_mpeg4_threaded_isr(struct amvdec_session *sess)
++{
++	struct codec_mpeg4 *m = sess->priv;
++	struct amvdec_core *core = sess->core;
++	u32 reg, rec;
++	bool ok;
++
++	meson_amvdec_write_dos(core, ASSIST_MBOX1_CLR_REG, 1);
++	if (!m)
++		return IRQ_HANDLED;
++	/* Cleared before the picture starts: nothing to report yet. */
++	reg = meson_amvdec_read_dos(core, MREG_BUFFEROUT);
++	if (!reg || !atomic_xchg(&m->busy, 0))
++		return IRQ_HANDLED;
++	cancel_delayed_work(&m->timeout);
++
++	/* The vendor driver finds the decoded buffer from this register. */
++	rec = meson_amvdec_read_dos(core, REC_CANVAS_ADDR) & MPEG4_CANVAS_MASK;
++	ok = reg != MPEG4_NEED_DATA && rec == (m->rec & MPEG4_CANVAS_MASK);
++	dev_dbg(core->dev,
++		"mpeg4: picture %u bufferout %x type %u/%u rec %06x err %u not_coded %u time_inc %u\n",
++		m->seq, reg, MPEG4_PIC_TYPE(reg), m->coding_type, rec,
++		meson_amvdec_read_dos(core, MP4_ERR_COUNT),
++		meson_amvdec_read_dos(core, MP4_NOT_CODED_CNT),
++		meson_amvdec_read_dos(core, MP4_VOP_TIME_INC));
++	if (ok) {
++		/* What the next VOP of the stream resumes from */
++		codec_mpeg4_save_ctx(m);
++		m->ctx_valid = true;
++	} else {
++		dev_dbg(core->dev, "mpeg4: picture %u failed\n", m->seq);
++	}
++	codec_mpeg4_done(m, !ok);
++	return IRQ_HANDLED;
++}
++
++struct amvdec_codec_ops meson_amvdec_codec_mpeg4_ops = {
++	.start = codec_mpeg4_start,
++	.stop = codec_mpeg4_stop,
++	.pre_stop = codec_mpeg4_pre_stop,
++	.isr = codec_mpeg4_isr,
++	.threaded_isr = codec_mpeg4_threaded_isr,
++};
+diff --git a/drivers/media/platform/amlogic/amvdec/codec_mpeg4.h b/drivers/media/platform/amlogic/amvdec/codec_mpeg4.h
+new file mode 100644
+index 000000000..35eeeb100
+--- /dev/null
++++ b/drivers/media/platform/amlogic/amvdec/codec_mpeg4.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * MPEG-4 Part 2 request decoding with the multi-instance firmware.
++ */
++
++#ifndef __MESON_AMVDEC_CODEC_MPEG4_H_
++#define __MESON_AMVDEC_CODEC_MPEG4_H_
++
++#include "amvdec.h"
++
++extern struct amvdec_codec_ops meson_amvdec_codec_mpeg4_ops;
++
++int meson_amvdec_codec_mpeg4_feed(struct amvdec_session *sess,
++				  struct vb2_buffer *vb,
++				  const struct v4l2_ctrl_mpeg4_vol *vol,
++				  const struct v4l2_ctrl_mpeg4_vop *vop,
++				  const struct v4l2_ctrl_mpeg4_quantisation *quant);
++
++#endif
+diff --git a/drivers/media/platform/amlogic/amvdec/codec_mpeg4_synth.h b/drivers/media/platform/amlogic/amvdec/codec_mpeg4_synth.h
+new file mode 100644
+index 000000000..21393a87c
+--- /dev/null
++++ b/drivers/media/platform/amlogic/amvdec/codec_mpeg4_synth.h
+@@ -0,0 +1,232 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * MPEG-4 Part 2 Video Object Layer synthesis from request controls.
++ *
++ * The multi-instance firmware parses the VOL and VOP headers itself, so a
++ * fresh decoder context needs a VOL ahead of the VOP of the request.  The
++ * syntax is that of ISO/IEC 14496-2 sections 6.2.2 and 6.2.3, restricted to
++ * what struct v4l2_ctrl_mpeg4_vol can express and the firmware decodes.
++ */
++
++#ifndef __MESON_AMVDEC_CODEC_MPEG4_SYNTH_H_
++#define __MESON_AMVDEC_CODEC_MPEG4_SYNTH_H_
++
++#include <linux/bitops.h>
++#include <linux/minmax.h>
++
++#include "codec_mpeg12_synth.h"
++
++/*
++ * VOS and Visual Object headers (10 bytes), VO and VOL start codes (8),
++ * VOL fields (at most 19) and two complete matrices (129).
++ */
++#define MPEG4_SYNTH_MAX_HEADERS		192
++
++#define MPEG4_SC_VO			0x00	/* video_object_start_code */
++#define MPEG4_SC_VOL			0x20	/* video_object_layer_start_code */
++#define MPEG4_SC_VOS			0xb0
++#define MPEG4_SC_VISUAL_OBJECT		0xb5
++#define MPEG4_SC_VOP			0xb6
++
++#define MPEG4_VISUAL_OBJECT_VIDEO	1
++#define MPEG4_ASPECT_SQUARE		1
++#define MPEG4_CHROMA_420		1
++#define MPEG4_VOL_PRIORITY		1
++
++/* next_start_code(): a zero bit, then one bits up to the byte boundary */
++static inline void mpeg4_bw_stuffing(struct mpeg12_bw *bw)
++{
++	mpeg12_bw_bit(bw, 0);
++	while (bw->bit != 7)
++		mpeg12_bw_bit(bw, 1);
++}
++
++static inline void mpeg4_bw_marker(struct mpeg12_bw *bw)
++{
++	mpeg12_bw_bit(bw, 1);
++}
++
++/* Number of bits of vop_time_increment, at least one. */
++static inline u32 mpeg4_time_increment_bits(u16 resolution)
++{
++	return max_t(u32, fls(resolution - 1), 1);
++}
++
++/*
++ * Check the parts of the VOL which the synthesized header cannot carry or
++ * which the firmware does not decode.  The control framework has already
++ * checked chroma format, shape, sprite and precision ranges and the flags.
++ */
++static inline int mpeg4_vol_validate(const struct v4l2_ctrl_mpeg4_vol *vol)
++{
++	u32 tbits;
++
++	if (vol->flags & (V4L2_MPEG4_VOL_FLAG_SHORT_VIDEO_HEADER |
++			  V4L2_MPEG4_VOL_FLAG_NEWPRED_ENABLE |
++			  V4L2_MPEG4_VOL_FLAG_REDUCED_RESOLUTION_VOP_ENABLE |
++			  V4L2_MPEG4_VOL_FLAG_SCALABILITY))
++		return -EINVAL;
++	/* The complexity estimation header is not part of the control. */
++	if (!(vol->flags & V4L2_MPEG4_VOL_FLAG_COMPLEXITY_ESTIMATION_DISABLE))
++		return -EINVAL;
++	if (vol->sprite_enable == V4L2_MPEG4_SPRITE_STATIC)
++		return -EINVAL;
++	if (vol->bits_per_pixel != 8)
++		return -EINVAL;
++	if (!vol->vop_time_increment_resolution ||
++	    !vol->video_object_layer_width ||
++	    !vol->video_object_layer_height ||
++	    vol->video_object_layer_width >= BIT(13) ||
++	    vol->video_object_layer_height >= BIT(13))
++		return -EINVAL;
++	tbits = mpeg4_time_increment_bits(vol->vop_time_increment_resolution);
++	if ((vol->flags & V4L2_MPEG4_VOL_FLAG_FIXED_VOP_RATE) &&
++	    (!vol->fixed_vop_time_increment ||
++	     vol->fixed_vop_time_increment >= BIT(tbits)))
++		return -EINVAL;
++	return 0;
++}
++
++static inline void mpeg4_bw_matrix(struct mpeg12_bw *bw, const u8 *mat)
++{
++	unsigned int i;
++
++	/* load_*_quant_mat, then all 64 coefficients: no early end marker */
++	mpeg12_bw_bit(bw, 1);
++	for (i = 0; i < 64; i++)
++		mpeg12_bw_u(bw, mat[i], 8);
++}
++
++static inline bool mpeg4_matrix_valid(const u8 *mat)
++{
++	unsigned int i;
++
++	/* A zero coefficient would end the matrix in the bitstream. */
++	for (i = 0; i < 64; i++)
++		if (!mat[i])
++			return false;
++	return true;
++}
++
++/*
++ * Write VOS and Visual Object headers when the stream had a profile and
++ * level, then a Video Object start code and the VOL.  Returns the size in
++ * bytes or a negative error.
++ */
++static inline int
++mpeg4_synth_vol(const struct v4l2_ctrl_mpeg4_vol *vol,
++		const struct v4l2_ctrl_mpeg4_quantisation *quant,
++		u8 *buf, u32 cap)
++{
++	bool quant_type = vol->flags & V4L2_MPEG4_VOL_FLAG_QUANT_TYPE;
++	bool qpel = vol->flags & V4L2_MPEG4_VOL_FLAG_QUARTER_SAMPLE;
++	bool gmc = vol->sprite_enable == V4L2_MPEG4_SPRITE_GMC;
++	bool not_8_bit;
++	struct mpeg12_bw bw;
++	u32 verid, tbits;
++	int ret;
++
++	ret = mpeg4_vol_validate(vol);
++	if (ret)
++		return ret;
++	if (quant_type && (!quant ||
++			   !mpeg4_matrix_valid(quant->intra_quant_mat) ||
++			   !mpeg4_matrix_valid(quant->nonintra_quant_mat)))
++		return -EINVAL;
++
++	/*
++	 * Only version 1 and later VOLs differ in syntax.  Quarter sample and
++	 * GMC exist from version 2 on, whatever the client remembered.
++	 */
++	verid = vol->video_object_layer_verid > 1 || qpel || gmc ? 2 : 1;
++	tbits = mpeg4_time_increment_bits(vol->vop_time_increment_resolution);
++	not_8_bit = vol->quant_precision != 5 || vol->bits_per_pixel != 8;
++
++	mpeg12_bw_init(&bw, buf, cap);
++
++	if (vol->profile_and_level_indication) {
++		mpeg12_bw_startcode(&bw, MPEG4_SC_VOS);
++		mpeg12_bw_u(&bw, vol->profile_and_level_indication, 8);
++		mpeg12_bw_startcode(&bw, MPEG4_SC_VISUAL_OBJECT);
++		mpeg12_bw_bit(&bw, 0);	/* is_visual_object_identifier */
++		mpeg12_bw_u(&bw, MPEG4_VISUAL_OBJECT_VIDEO, 4);
++		mpeg12_bw_bit(&bw, 0);	/* video_signal_type */
++		mpeg4_bw_stuffing(&bw);
++	}
++
++	mpeg12_bw_startcode(&bw, MPEG4_SC_VO);
++	mpeg12_bw_startcode(&bw, MPEG4_SC_VOL);
++	mpeg12_bw_bit(&bw, 0);		/* random_accessible_vol */
++	mpeg12_bw_u(&bw, vol->video_object_type_indication, 8);
++	if (verid != 1) {
++		mpeg12_bw_bit(&bw, 1);	/* is_object_layer_identifier */
++		mpeg12_bw_u(&bw, verid, 4);
++		mpeg12_bw_u(&bw, MPEG4_VOL_PRIORITY, 3);
++	} else {
++		mpeg12_bw_bit(&bw, 0);
++	}
++	mpeg12_bw_u(&bw, MPEG4_ASPECT_SQUARE, 4);
++	mpeg12_bw_bit(&bw, 1);		/* vol_control_parameters */
++	mpeg12_bw_u(&bw, MPEG4_CHROMA_420, 2);
++	mpeg12_bw_bit(&bw, !!(vol->flags & V4L2_MPEG4_VOL_FLAG_LOW_DELAY));
++	mpeg12_bw_bit(&bw, 0);		/* vbv_parameters */
++	mpeg12_bw_u(&bw, 0, 2);		/* video_object_layer_shape */
++	mpeg4_bw_marker(&bw);
++	mpeg12_bw_u(&bw, vol->vop_time_increment_resolution, 16);
++	mpeg4_bw_marker(&bw);
++	if (vol->flags & V4L2_MPEG4_VOL_FLAG_FIXED_VOP_RATE) {
++		mpeg12_bw_bit(&bw, 1);
++		mpeg12_bw_u(&bw, vol->fixed_vop_time_increment, tbits);
++	} else {
++		mpeg12_bw_bit(&bw, 0);
++	}
++	mpeg4_bw_marker(&bw);
++	mpeg12_bw_u(&bw, vol->video_object_layer_width, 13);
++	mpeg4_bw_marker(&bw);
++	mpeg12_bw_u(&bw, vol->video_object_layer_height, 13);
++	mpeg4_bw_marker(&bw);
++	mpeg12_bw_bit(&bw, !!(vol->flags & V4L2_MPEG4_VOL_FLAG_INTERLACED));
++	mpeg12_bw_bit(&bw, !!(vol->flags & V4L2_MPEG4_VOL_FLAG_OBMC_DISABLE));
++	if (verid == 1)
++		mpeg12_bw_bit(&bw, gmc);
++	else
++		mpeg12_bw_u(&bw, vol->sprite_enable, 2);
++	if (gmc) {
++		mpeg12_bw_u(&bw, vol->no_of_sprite_warping_points, 6);
++		mpeg12_bw_u(&bw, vol->sprite_warping_accuracy, 2);
++		mpeg12_bw_bit(&bw, !!(vol->flags &
++				      V4L2_MPEG4_VOL_FLAG_SPRITE_BRIGHTNESS_CHANGE));
++	}
++	mpeg12_bw_bit(&bw, not_8_bit);
++	if (not_8_bit) {
++		mpeg12_bw_u(&bw, vol->quant_precision, 4);
++		mpeg12_bw_u(&bw, vol->bits_per_pixel, 4);
++	}
++	mpeg12_bw_bit(&bw, quant_type);
++	if (quant_type) {
++		mpeg4_bw_matrix(&bw, quant->intra_quant_mat);
++		mpeg4_bw_matrix(&bw, quant->nonintra_quant_mat);
++	}
++	if (verid != 1)
++		mpeg12_bw_bit(&bw, qpel);
++	mpeg12_bw_bit(&bw, 1);		/* complexity_estimation_disable */
++	mpeg12_bw_bit(&bw, !!(vol->flags &
++			      V4L2_MPEG4_VOL_FLAG_RESYNC_MARKER_DISABLE));
++	mpeg12_bw_bit(&bw, !!(vol->flags & V4L2_MPEG4_VOL_FLAG_DATA_PARTITIONED));
++	if (vol->flags & V4L2_MPEG4_VOL_FLAG_DATA_PARTITIONED)
++		mpeg12_bw_bit(&bw, !!(vol->flags &
++				      V4L2_MPEG4_VOL_FLAG_REVERSIBLE_VLC));
++	if (verid != 1) {
++		mpeg12_bw_bit(&bw, 0);	/* newpred_enable */
++		mpeg12_bw_bit(&bw, 0);	/* reduced_resolution_vop_enable */
++	}
++	mpeg12_bw_bit(&bw, 0);		/* scalability */
++	mpeg4_bw_stuffing(&bw);
++
++	/* The writer drops what does not fit: a full buffer is an overflow. */
++	if (bw.byte >= cap)
++		return -ENOSPC;
++	return mpeg12_bw_bytes(&bw);
++}
++
++#endif
+diff --git a/drivers/media/platform/amlogic/amvdec/dos_regs.h b/drivers/media/platform/amlogic/amvdec/dos_regs.h
+index 7ada703aa..444bd8820 100644
+--- a/drivers/media/platform/amlogic/amvdec/dos_regs.h
++++ b/drivers/media/platform/amlogic/amvdec/dos_regs.h
+@@ -33,6 +33,9 @@
+ #define SLICE_VER_POS_PIC_TYPE	0x3010
+ #define MB_INFO	0x30b0
+ #define VCOP_CTRL_REG	0x3800
++#define DC_AC_CTRL		0x3814
++#define RV_AI_MB_COUNT		0x3830
++#define IQIDCT_CONTROL		0x3838
+ #define MDEC_PIC_DC_THRESH	0x26e0
+ 
+ /* Firmware interface registers */
+@@ -55,11 +58,14 @@
+ #define AV_SCRATCH_H		0x2744
+ #define AV_SCRATCH_I		0x2748
+ #define AV_SCRATCH_J		0x274c
++#define AV_SCRATCH_K		0x2750
+ #define AV_SCRATCH_L		0x2754
+ 
+ #define MPEG1_2_REG		0x3004
+ #define PIC_HEAD_INFO		0x300c
+ #define POWER_CTL_VLD		0x3020
++#define SLICE_QP		0x3028
++#define RESYNC_MARKER_LENGTH	0x3038
+ #define VIFF_BIT_CNT		0x3068
+ #define M4_CONTROL_REG		0x30a4
+ 
+diff --git a/drivers/media/platform/amlogic/amvdec/esparser.c b/drivers/media/platform/amlogic/amvdec/esparser.c
+index 8f39b6d15..0ce89f5c5 100644
+--- a/drivers/media/platform/amlogic/amvdec/esparser.c
++++ b/drivers/media/platform/amlogic/amvdec/esparser.c
+@@ -26,6 +26,7 @@
+ #include "codec_hevc_synth.h"
+ #include "codec_mpeg12.h"
+ #include "codec_mpeg12_synth.h"
++#include "codec_mpeg4.h"
+ #include "codec_vc1.h"
+ #include "codec_av1.h"
+ #include "codec_h264.h"
+@@ -357,6 +358,7 @@ esparser_queue(struct amvdec_session *sess, struct vb2_v4l2_buffer *vbuf)
+ 	u16 mpeg2_tref = 0;
+ 	bool mpeg2_second = false;
+ 	bool mpeg2_job = false;
++	bool mpeg4_job = false;
+ 	bool vc1_job = false;
+ 	bool av1_job = false;
+ 
+@@ -750,6 +752,46 @@ esparser_queue(struct amvdec_session *sess, struct vb2_v4l2_buffer *vbuf)
+ 		dev_dbg(core->dev,
+ 			"MPEG2 synthesized %d header bytes, coding_type=%u\n",
+ 			hdrs_len, f->mpeg2_pic.picture_coding_type);
++	} else if (sess->fmt_out->pixfmt == V4L2_PIX_FMT_MPEG4_SLICE) {
++		ctrl = v4l2_ctrl_find(&sess->ctrl_handler,
++				      V4L2_CID_STATELESS_MPEG4_VOL);
++		if (!ctrl || !ctrl->p_cur.p_mpeg4_vol) {
++			dev_err_ratelimited(core->dev, "MPEG4 VOL control missing\n");
++			esparser_src_error(sess, vbuf);
++			return -EINVAL;
++		}
++		f->mpeg4_vol = *ctrl->p_cur.p_mpeg4_vol;
++		/* The canvases are sized from the negotiated format. */
++		if (DIV_ROUND_UP(f->mpeg4_vol.video_object_layer_width, 16) >
++		    DIV_ROUND_UP(sess->width, 16) ||
++		    DIV_ROUND_UP(f->mpeg4_vol.video_object_layer_height, 16) >
++		    DIV_ROUND_UP(sess->height, 16)) {
++			dev_err_ratelimited(core->dev,
++					    "MPEG4 VOL size %ux%u exceeds negotiated %ux%u\n",
++					    f->mpeg4_vol.video_object_layer_width,
++					    f->mpeg4_vol.video_object_layer_height,
++					    sess->width, sess->height);
++			esparser_src_error(sess, vbuf);
++			return -EINVAL;
++		}
++		ctrl = v4l2_ctrl_find(&sess->ctrl_handler,
++				      V4L2_CID_STATELESS_MPEG4_VOP);
++		if (!ctrl || !ctrl->p_cur.p_mpeg4_vop) {
++			dev_err_ratelimited(core->dev, "MPEG4 VOP control missing\n");
++			esparser_src_error(sess, vbuf);
++			return -EINVAL;
++		}
++		f->mpeg4_vop = *ctrl->p_cur.p_mpeg4_vop;
++		ctrl = v4l2_ctrl_find(&sess->ctrl_handler,
++				      V4L2_CID_STATELESS_MPEG4_QUANTISATION);
++		if (!ctrl || !ctrl->p_cur.p_mpeg4_quantisation) {
++			dev_err_ratelimited(core->dev,
++					    "MPEG4 QUANTISATION control missing\n");
++			esparser_src_error(sess, vbuf);
++			return -EINVAL;
++		}
++		f->mpeg4_quant = *ctrl->p_cur.p_mpeg4_quantisation;
++		mpeg4_job = true;
+ 	} else if (sess->fmt_out->pixfmt == V4L2_PIX_FMT_VC1_SLICE) {
+ 		vc1_job = true;
+ 	} else {
+@@ -950,6 +992,11 @@ esparser_queue(struct amvdec_session *sess, struct vb2_v4l2_buffer *vbuf)
+ 		if (f->mpeg2_job_pic.picture_coding_type ==
+ 		    V4L2_MPEG2_PIC_CODING_TYPE_B)
+ 			refs[n++] = f->mpeg2_job_pic.backward_ref_ts;
++	} else if (mpeg4_job) {
++		if (f->mpeg4_vop.vop_coding_type != V4L2_MPEG4_VOP_CODING_TYPE_I)
++			refs[n++] = f->mpeg4_vop.forward_ref_ts;
++		if (f->mpeg4_vop.vop_coding_type == V4L2_MPEG4_VOP_CODING_TYPE_B)
++			refs[n++] = f->mpeg4_vop.backward_ref_ts;
+ 	} else if (vp9_frame_ptr && !(f->vp9_frame.flags &
+ 		   (V4L2_VP9_FRAME_FLAG_KEY_FRAME | V4L2_VP9_FRAME_FLAG_INTRA_ONLY))) {
+ 		n = 3;
+@@ -995,6 +1042,22 @@ esparser_queue(struct amvdec_session *sess, struct vb2_v4l2_buffer *vbuf)
+ 		}
+ 		return 0;
+ 	}
++	if (mpeg4_job) {
++		/* The VLD reads this buffer directly, as for MPEG-2. */
++		sess->request_job.credit = true;
++		atomic_inc(&sess->esparser_queued_bufs);
++		ret = meson_amvdec_codec_mpeg4_feed(sess, vb, &f->mpeg4_vol,
++						    &f->mpeg4_vop,
++						    &f->mpeg4_quant);
++		if (ret) {
++			dev_dbg(core->dev, "MPEG4 request refused: %d\n", ret);
++			sess->request_job.credit = false;
++			atomic_dec(&sess->esparser_queued_bufs);
++			esparser_src_error(sess, vbuf);
++			return ret;
++		}
++		return 0;
++	}
+ 	if (mpeg2_job) {
+ 		/* The VLD reads this buffer directly; nothing goes
+ 		 * through the parser FIFO.
+-- 
+2.56.1
+
