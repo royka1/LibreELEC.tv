@@ -1,0 +1,55 @@
+From db719d420d322d3c97dadc99ed42963f36719ff6 Mon Sep 17 00:00:00 2001
+From: roy <397414+royka1@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 12:30:20 +0100
+Subject: [PATCH] drm/meson: set the GXM VD2 data width like the vendor kernel
+
+The vendor's "default 10bit setting for gxm" writes 0x22000 to
+VPP_DOLBY_CTRL; meson-drm writes only VPP_PPS_DUMMY_DATA_MODE (0x20000).
+Bit 13 is what makes VD2 data enter the VPP at the same scale as VD1:
+without it, VD2 shown alone through the preblend comes out four times
+too large (every Y/Cb/Cr value <<2, clipped at 0x3ff), measured on an
+S912 with the VPP matrix probe on a colour bar picture. With the vendor
+value VD2 matches VD1 bit for bit and VD1 is unchanged.
+
+meson-drm never shows VD2 on its own, so this only matters for the next
+change, which can put the video plane on VD2.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/meson/meson_registers.h | 5 +++++
+ drivers/gpu/drm/meson/meson_vpp.c       | 3 ++-
+ 2 files changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/meson/meson_registers.h b/drivers/gpu/drm/meson/meson_registers.h
+index d88a10c69..dd534c9b0 100644
+--- a/drivers/gpu/drm/meson/meson_registers.h
++++ b/drivers/gpu/drm/meson/meson_registers.h
+@@ -564,6 +564,11 @@
+ #define VPP_PEAKING_NLP_1 0x1d93
+ #define VPP_DOLBY_CTRL 0x1d93
+ #define VPP_PPS_DUMMY_DATA_MODE (1 << 17)
++/*
++ * GXM: part of the vendor's "default 10bit setting" (0x22000). Without it
++ * VD2 reaches the VPP two bits too high (4x, measured), VD1 is unaffected.
++ */
++#define VPP_DOLBY_CTRL_GXM_VD2_10BIT BIT(13)
+ #define VPP_PEAKING_NLP_2 0x1d94
+ #define VPP_PEAKING_NLP_3 0x1d95
+ #define VPP_PEAKING_NLP_4 0x1d96
+diff --git a/drivers/gpu/drm/meson/meson_vpp.c b/drivers/gpu/drm/meson/meson_vpp.c
+index 92e7d26ab..159cf0ea7 100644
+--- a/drivers/gpu/drm/meson/meson_vpp.c
++++ b/drivers/gpu/drm/meson/meson_vpp.c
+@@ -96,7 +96,8 @@ void meson_vpp_init(struct meson_drm *priv)
+ 	else if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_GXM)) {
+ 		writel_bits_relaxed(0xff << 16, 0xff << 16,
+ 				    priv->io_base + _REG(VIU_MISC_CTRL1));
+-		writel_relaxed(VPP_PPS_DUMMY_DATA_MODE,
++		writel_relaxed(VPP_PPS_DUMMY_DATA_MODE |
++			       VPP_DOLBY_CTRL_GXM_VD2_10BIT,
+ 			       priv->io_base + _REG(VPP_DOLBY_CTRL));
+ 		writel_relaxed(0x1020080,
+ 				priv->io_base + _REG(VPP_DUMMY_DATA1));
+-- 
+2.56.1
+

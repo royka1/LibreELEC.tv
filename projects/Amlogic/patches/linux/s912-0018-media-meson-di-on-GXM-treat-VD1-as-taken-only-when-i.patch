@@ -1,0 +1,76 @@
+From fbc10581a5b64f391f4844586235c32afa6a3a77 Mon Sep 17 00:00:00 2001
+From: roy <397414+royka1@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 12:30:20 +0100
+Subject: [PATCH] media: meson-di: on GXM, treat VD1 as taken only when it
+ feeds the preblend
+
+The GXM backend refused to run, and handed VD1 back without restoring
+it, when VPP_MISC had VD1 in the preblend or the "VD1" post-blend input.
+That post-blend input is the scaler output, which the display also uses
+when meson-drm shows its video plane through VD2 (gx_video_vd2), with
+VD1 out of the preblend. Only the preblend bit means the display reads
+VD1.
+
+Tested on an S912: Kodi plays 1080i MPEG-2 through deinterlace_v4l2m2m
+with the plane on VD2, the deinterlacer runs at the field rate and no
+job is refused.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../media/platform/amlogic/meson-di/meson-di-hw-gx.c  | 11 ++++++-----
+ .../media/platform/amlogic/meson-di/meson-di-regs.h   |  3 +--
+ 2 files changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-hw-gx.c b/drivers/media/platform/amlogic/meson-di/meson-di-hw-gx.c
+index e7a084fe9..9bc35b069 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-hw-gx.c
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-hw-gx.c
+@@ -9,7 +9,10 @@
+  * interface of the VIU. Writing the post result back to memory (DI_DIWR)
+  * works on GXM as well; the vendor only declares it for G12A and later.
+  * VIU_MISC_CTRL0 routes VD1 to the deinterlacer while a job runs, so the
+- * display must not be using VD1 at the same time.
++ * display must not be using VD1 at the same time. VD1 feeds the display
++ * through the VPP preblend; the "VD1" postblend input is the scaler output,
++ * which the display also uses with its video plane on VD2 (meson-drm
++ * gx_video_vd2), so only the preblend bit marks VD1 as taken.
+  *
+  * Register sequences follow the vendor 3.14 and 4.9 GX code paths
+  * (enable_di_pre_aml, enable_di_post_2, set_di_if0_mif in post write
+@@ -241,8 +244,7 @@ int meson_di_gx_claim(struct meson_di *di)
+ {
+ 	unsigned int i;
+ 
+-	if (di_read(di, VPP_MISC) &
+-	    (VPP_MISC_VD1_POSTBLEND | VPP_MISC_VD1_PREBLEND))
++	if (di_read(di, VPP_MISC) & VPP_MISC_VD1_PREBLEND)
+ 		return -EBUSY;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(gx_vd1_regs); i++)
+@@ -256,8 +258,7 @@ int meson_di_gx_claim(struct meson_di *di)
+ 
+ int meson_di_gx_release(struct meson_di *di)
+ {
+-	bool busy = di_read(di, VPP_MISC) &
+-		    (VPP_MISC_VD1_POSTBLEND | VPP_MISC_VD1_PREBLEND);
++	bool busy = di_read(di, VPP_MISC) & VPP_MISC_VD1_PREBLEND;
+ 	unsigned int i;
+ 
+ 	di_write(di, DI_POST_CTRL, 0);
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-regs.h b/drivers/media/platform/amlogic/meson-di/meson-di-regs.h
+index 6cd098a53..5e3d8d22b 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-regs.h
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-regs.h
+@@ -276,8 +276,7 @@
+ #define VIU_MISC_VD1_TO_DI_VAL		(5 << 16)
+ #define VIU_MISC_DI_POST_WR		BIT(28)
+ 
+-/* VPP_MISC: the display blends VD1 */
+-#define VPP_MISC_VD1_POSTBLEND		BIT(10)
++/* VPP_MISC: the display reads VD1 into the preblend */
+ #define VPP_MISC_VD1_PREBLEND		BIT(14)
+ 
+ /* DI_INTR_CTRL on GX: one interrupt line for the pre and post stages */
+-- 
+2.56.1
+
