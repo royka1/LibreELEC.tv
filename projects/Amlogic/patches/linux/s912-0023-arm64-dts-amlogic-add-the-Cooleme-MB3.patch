@@ -1,0 +1,149 @@
+From 033bcc91d48e7b60ed5b38992d2081ea151102f3 Mon Sep 17 00:00:00 2001
+From: roy <397414+royka1@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 16:03:47 +0100
+Subject: [PATCH] arm64: dts: amlogic: add the Cooleme MB3
+
+The Cooleme MB3 is an S912 TV box on the Amlogic q201 design with an
+RTL8211F gigabit PHY, wired like on the Beelink GT1 Ultimate, and a
+Qualcomm QCA9377 Wi-Fi/Bluetooth module. The GT1 Ultimate DT runs it
+apart from Bluetooth: it describes a Broadcom chip, so hci_uart_bcm
+drives the QCA9377 on UART_A and gives up after its Broadcom vendor
+commands fail ("BCM: failed to write update baudrate (-56)").
+
+Describe the board with the GT1 Ultimate's Ethernet wiring and the
+QCA9377 Bluetooth like meson-gxl-s905d-sml5442tw: qcom,qca9377-bt on
+UART_A, enabled by GPIOX_17 (the vendor bt-dev reset pin) and clocked
+by wifi32k. The Wi-Fi needs no node, as ath10k_sdio finds the QCA9377
+by its SDIO IDs, so sd_emmc_a loses its addressing cells. The front
+LED, the buttons and the IR remote keymap are left out until they are
+known for this box.
+
+Tested on a Cooleme MB3: Ethernet links at 1 Gb/s; hci_qca loads
+rampatch/nvm_00230302 ("QCA setup on UART is completed"), BlueZ powers
+hci0 and an LE scan reports nearby devices; ath10k_sdio loads the
+Wi-Fi firmware. dtc W=1 reports the same warnings as for the other GXM
+boards.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../devicetree/bindings/arm/amlogic.yaml      |  1 +
+ .../devicetree/bindings/vendor-prefixes.yaml  |  2 +
+ arch/arm64/boot/dts/amlogic/Makefile          |  1 +
+ .../dts/amlogic/meson-gxm-cooleme-mb3.dts     | 68 +++++++++++++++++++
+ 4 files changed, 72 insertions(+)
+ create mode 100644 arch/arm64/boot/dts/amlogic/meson-gxm-cooleme-mb3.dts
+
+diff --git a/Documentation/devicetree/bindings/arm/amlogic.yaml b/Documentation/devicetree/bindings/arm/amlogic.yaml
+index ad466660b..b7faa4df2 100644
+--- a/Documentation/devicetree/bindings/arm/amlogic.yaml
++++ b/Documentation/devicetree/bindings/arm/amlogic.yaml
+@@ -130,6 +130,7 @@ properties:
+               - amlogic,q200
+               - amlogic,q201
+               - azw,gt1-ultimate
++              - cooleme,mb3
+               - khadas,vim2
+               - kingnovel,r-box-pro
+               - libretech,aml-s912-pc
+diff --git a/Documentation/devicetree/bindings/vendor-prefixes.yaml b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+index 187af63c7..514ab87a6 100644
+--- a/Documentation/devicetree/bindings/vendor-prefixes.yaml
++++ b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+@@ -369,6 +369,8 @@ patternProperties:
+     description: ComVetia AG
+   "^congatec,.*":
+     description: congatec GmbH
++  "^cooleme,.*":
++    description: Cooleme (TV boxes)
+   "^coolpi,.*":
+     description: cool-pi.com
+   "^coreriver,.*":
+diff --git a/arch/arm64/boot/dts/amlogic/Makefile b/arch/arm64/boot/dts/amlogic/Makefile
+index 6a09b374f..01a2a9e03 100644
+--- a/arch/arm64/boot/dts/amlogic/Makefile
++++ b/arch/arm64/boot/dts/amlogic/Makefile
+@@ -78,6 +78,7 @@ dtb-$(CONFIG_ARCH_MESON) += meson-gxl-s905x-nexbox-a95x.dtb
+ dtb-$(CONFIG_ARCH_MESON) += meson-gxl-s905x-p212.dtb
+ dtb-$(CONFIG_ARCH_MESON) += meson-gxl-s905x-vero4k.dtb
+ dtb-$(CONFIG_ARCH_MESON) += meson-gxlx-s905l-p271.dtb
++dtb-$(CONFIG_ARCH_MESON) += meson-gxm-cooleme-mb3.dtb
+ dtb-$(CONFIG_ARCH_MESON) += meson-gxm-gt1-ultimate.dtb
+ dtb-$(CONFIG_ARCH_MESON) += meson-gxm-khadas-vim2.dtb
+ dtb-$(CONFIG_ARCH_MESON) += meson-gxm-mecool-kiii-pro.dtb
+diff --git a/arch/arm64/boot/dts/amlogic/meson-gxm-cooleme-mb3.dts b/arch/arm64/boot/dts/amlogic/meson-gxm-cooleme-mb3.dts
+new file mode 100644
+index 000000000..31c26ef76
+--- /dev/null
++++ b/arch/arm64/boot/dts/amlogic/meson-gxm-cooleme-mb3.dts
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
++/*
++ * Cooleme MB3: S912 TV box on the Amlogic q201 design, with an RTL8211F
++ * gigabit Ethernet PHY and a Qualcomm QCA9377 Wi-Fi/Bluetooth module.
++ *
++ * The PHY is wired like on the Beelink GT1 Ultimate (RGMII, reset on
++ * GPIOZ_14, interrupt on GPIOZ_15). ath10k_sdio finds the QCA9377 Wi-Fi
++ * on sd_emmc_a by its SDIO IDs, so it needs no node. Bluetooth is on
++ * UART_A, enabled by GPIOX_17 (the vendor bt-dev reset pin) and clocked
++ * by the 32.768 kHz wifi32k clock, like the QCA9377 on
++ * meson-gxl-s905d-sml5442tw.
++ *
++ * The front LED, the buttons and the IR remote keymap are not described
++ * yet.
++ */
++
++/dts-v1/;
++
++#include "meson-gxm.dtsi"
++#include "meson-gx-p23x-q20x.dtsi"
++
++/ {
++	compatible = "cooleme,mb3", "amlogic,s912", "amlogic,meson-gxm";
++	model = "Cooleme MB3";
++};
++
++&ethmac {
++	pinctrl-0 = <&eth_pins>;
++	pinctrl-names = "default";
++	phy-handle = <&external_phy>;
++	amlogic,tx-delay-ns = <2>;
++	phy-mode = "rgmii";
++};
++
++&external_mdio {
++	external_phy: ethernet-phy@0 {
++		/* Realtek RTL8211F (0x001cc916) */
++		reg = <0>;
++		max-speed = <1000>;
++
++		reset-assert-us = <10000>;
++		reset-deassert-us = <80000>;
++		reset-gpios = <&gpio GPIOZ_14 GPIO_ACTIVE_LOW>;
++
++		interrupt-parent = <&gpio_intc>;
++		/* MAC_INTR on GPIOZ_15 */
++		interrupts = <25 IRQ_TYPE_LEVEL_LOW>;
++	};
++};
++
++&sd_emmc_a {
++	/delete-property/ #address-cells;
++	/delete-property/ #size-cells;
++};
++
++&uart_A {
++	status = "okay";
++	pinctrl-0 = <&uart_a_pins>, <&uart_a_cts_rts_pins>;
++	pinctrl-names = "default";
++	uart-has-rtscts;
++
++	bluetooth {
++		compatible = "qcom,qca9377-bt";
++		enable-gpios = <&gpio GPIOX_17 GPIO_ACTIVE_HIGH>;
++		max-speed = <2000000>;
++		clocks = <&wifi32k>;
++	};
++};
+-- 
+2.56.1
+
