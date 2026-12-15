@@ -1,0 +1,108 @@
+From ab4417c8c65ef16e217fc29f969e6016071cf3d4 Mon Sep 17 00:00:00 2001
+From: roy <397414+royka1@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:56:58 +0100
+Subject: [PATCH 29/31] media: meson-di: add GXL
+
+GXL has the GXM deinterlacer: in the vendor kernel the two take the same
+code paths (clock gating, VD1 routing to the post stage, 10-bit packing)
+and differ only in AFBC input, which this driver does not use. Bind the
+GX backend to "amlogic,gxl-di" as well.
+
+Untested on GXL hardware.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/platform/amlogic/meson-di/Kconfig          | 9 +++++----
+ drivers/media/platform/amlogic/meson-di/meson-di-core.c  | 8 +++++++-
+ drivers/media/platform/amlogic/meson-di/meson-di-hw-gx.c | 5 +++--
+ drivers/media/platform/amlogic/meson-di/meson-di.h       | 1 +
+ 4 files changed, 16 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/media/platform/amlogic/meson-di/Kconfig b/drivers/media/platform/amlogic/meson-di/Kconfig
+index cfde10cbe..bde46fba7 100644
+--- a/drivers/media/platform/amlogic/meson-di/Kconfig
++++ b/drivers/media/platform/amlogic/meson-di/Kconfig
+@@ -10,10 +10,11 @@ config VIDEO_MESON_DI
+ 	select VIDEOBUF2_DMA_CONTIG
+ 	select V4L2_MEM2MEM_DEV
+ 	help
+-	  Support for the video deinterlacer (DI) of the Amlogic GXM, G12A,
+-	  G12B and SM1 SoCs as a V4L2 memory-to-memory device. On GXM the
+-	  post stage borrows the VD1 interface of the display, so jobs fail
+-	  while the display shows a video plane.
++	  Support for the video deinterlacer (DI) of the Amlogic GXL, GXM,
++	  G12A, G12B, SM1 and S4 SoCs as a V4L2 memory-to-memory device. On
++	  GXL and GXM the post stage borrows the VD1 interface of the
++	  display, so jobs fail while the display shows a video plane on VD1
++	  (meson-drm moves it to VD2 when the deinterlacer is enabled).
+ 
+ 	  To compile this driver as a module, choose M here: the module will
+ 	  be called meson-di.
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-core.c b/drivers/media/platform/amlogic/meson-di/meson-di-core.c
+index 6320ec39f..3511a6805 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-core.c
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-core.c
+@@ -906,6 +906,11 @@ static void meson_di_remove(struct platform_device *pdev)
+ 	meson_di_canvases_free(di);
+ }
+ 
++static const struct meson_di_data meson_di_gxl_data = {
++	.soc = MESON_DI_GXL,
++	.gx = true,
++};
++
+ static const struct meson_di_data meson_di_gxm_data = {
+ 	.soc = MESON_DI_GXM,
+ 	.gx = true,
+@@ -929,6 +934,7 @@ static const struct meson_di_data meson_di_s4_data = {
+ };
+ 
+ static const struct of_device_id meson_di_match[] = {
++	{ .compatible = "amlogic,gxl-di", .data = &meson_di_gxl_data },
+ 	{ .compatible = "amlogic,gxm-di", .data = &meson_di_gxm_data },
+ 	{ .compatible = "amlogic,g12a-di", .data = &meson_di_g12a_data },
+ 	{ .compatible = "amlogic,g12b-di", .data = &meson_di_g12b_data },
+@@ -950,5 +956,5 @@ static struct platform_driver meson_di_driver = {
+ module_platform_driver(meson_di_driver);
+ 
+ MODULE_AUTHOR("Christian Hewitt <christianshewitt@gmail.com>");
+-MODULE_DESCRIPTION("Amlogic GXM/G12A/G12B/SM1 video deinterlacer");
++MODULE_DESCRIPTION("Amlogic GXL/GXM/G12A/G12B/SM1/S4 video deinterlacer");
+ MODULE_LICENSE("GPL");
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-hw-gx.c b/drivers/media/platform/amlogic/meson-di/meson-di-hw-gx.c
+index 778880b30..f521b0a73 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-hw-gx.c
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-hw-gx.c
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /*
+- * Amlogic GXM video deinterlacer backend
++ * Amlogic GXL/GXM video deinterlacer backend
+  *
+  * The pre-G12A deinterlacer has the same pre stage as G12A (input, memory
+  * and chan2 read interfaces, NR/motion/field-count writes) but its post
+@@ -17,7 +17,8 @@
+  * Register sequences follow the vendor 3.14 and 4.9 GX code paths
+  * (enable_di_pre_aml, enable_di_post_2, set_di_if0_mif in post write
+  * mode) and were brought up on an S912 (GXM) with a test module first.
+- * GXL and GXBB share the vendor code path but are untested.
++ * GXL shares the vendor code path (the vendor driver tells the two apart
++ * only for AFBC input, which is not used here) but is untested; GXBB too.
+  */
+ 
+ #include <linux/soc/amlogic/meson-canvas.h>
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di.h b/drivers/media/platform/amlogic/meson-di/meson-di.h
+index 14e8c8b3e..df0971608 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di.h
++++ b/drivers/media/platform/amlogic/meson-di/meson-di.h
+@@ -28,6 +28,7 @@
+ #define MESON_DI_GX_VD1_REGS	32
+ 
+ enum meson_di_soc {
++	MESON_DI_GXL,
+ 	MESON_DI_GXM,
+ 	MESON_DI_G12A,
+ 	MESON_DI_G12B,
+-- 
+2.56.1
+

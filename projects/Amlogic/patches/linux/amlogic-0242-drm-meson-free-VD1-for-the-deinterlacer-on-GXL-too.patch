@@ -1,0 +1,99 @@
+From 58e9bdc509133b8d70d4058243c73938282735ba Mon Sep 17 00:00:00 2001
+From: roy <397414+royka1@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:57:25 +0100
+Subject: [PATCH 30/31] drm/meson: free VD1 for the deinterlacer on GXL too
+
+The GXL deinterlacer's post stage also reads through VD1, so show the
+GXL video plane through VD2 when an "amlogic,gxl-di" node is enabled,
+like on GXM. VPP_DOLBY_CTRL stays GXM-only: the vendor kernel sets its
+"default 10bit setting" only on GXM, whose VPP carries 10-bit data for
+its Dolby Vision core, and leaves VD2 on GXL as it is. The VD2 blend
+alpha is the same on both in the vendor code.
+
+Untested on GXL hardware. meson_drm.gx_video_vd2=0 keeps the plane on
+VD1 (the deinterlacer then fails while video is shown).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/meson/meson_crtc.c | 33 ++++++++++++++++++++----------
+ 1 file changed, 22 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/gpu/drm/meson/meson_crtc.c b/drivers/gpu/drm/meson/meson_crtc.c
+index 912bd6e75..3e41d8b39 100644
+--- a/drivers/gpu/drm/meson/meson_crtc.c
++++ b/drivers/gpu/drm/meson/meson_crtc.c
+@@ -30,16 +30,23 @@
+ #include "meson_osd_afbcd.h"
+ 
+ /*
+- * GXM can show the video plane through VD2 instead of VD1: VD2 enters the
+- * preblend, whose output goes through the VPP scaler like VD1 does. VD1 is
+- * then free for the GXM deinterlacer, whose post stage reads through it.
+- * By default (-1) this is on when the deinterlacer is enabled in the
+- * device tree. AFBC buffers stay on VD1. GXL and GXBB are untested.
++ * GXL and GXM can show the video plane through VD2 instead of VD1: VD2
++ * enters the preblend, whose output goes through the VPP scaler like VD1
++ * does. VD1 is then free for the deinterlacer, whose post stage reads
++ * through it on these SoCs. By default (-1) this is on when the
++ * deinterlacer is enabled in the device tree. AFBC buffers stay on VD1.
++ * Tested on GXM; GXL is untested, GXBB is not supported.
+  */
+ static int gx_video_vd2 = -1;
+ module_param(gx_video_vd2, int, 0644);
+ MODULE_PARM_DESC(gx_video_vd2,
+-		 "GXM: show the video plane through VD2, freeing VD1 for the deinterlacer (-1: when it is enabled, default; 0: no; 1: yes)");
++		 "GXL/GXM: show the video plane through VD2, freeing VD1 for the deinterlacer (-1: when it is enabled, default; 0: no; 1: yes)");
++
++static const struct of_device_id meson_crtc_gx_di_match[] = {
++	{ .compatible = "amlogic,gxl-di" },
++	{ .compatible = "amlogic,gxm-di" },
++	{ }
++};
+ 
+ #define MESON_G12A_VIU_OFFSET	0x5ec0
+ #define MESON_S4_VIU_OFFSET	0xb6c0
+@@ -65,7 +72,7 @@ struct meson_crtc {
+ };
+ #define to_meson_crtc(x) container_of(x, struct meson_crtc, base)
+ 
+-/* Switch the GXM video plane between VD1 and VD2 */
++/* Switch the GXL/GXM video plane between VD1 and VD2 */
+ static void meson_crtc_select_vd(struct meson_drm *priv, bool vd2)
+ {
+ 	if (vd2 == priv->viu.vd1_on_vd2)
+@@ -341,7 +348,8 @@ static void meson_crtc_enable_vd1(struct meson_drm *priv)
+ 		 * VD2 alone in the preblend, scaled like VD1. The alpha blends
+ 		 * VD2 over black, opaque from 0x100; 0x1ff is the vendor's
+ 		 * value for this VPP. VD2 needs VPP_DOLBY_CTRL_GXM_VD2_10BIT
+-		 * (meson_vpp_init) on GXM.
++		 * (meson_vpp_init) on GXM. GXL has no 10-bit VPP path (the
++		 * vendor sets this only on GXM), so VD2 is left as is there.
+ 		 */
+ 		writel_bits_relaxed(VPP_VD1_PREBLEND | VPP_VD2_PREBLEND |
+ 				    VPP_PREBLEND_ENABLE | VPP_VD2_ALPHA_MASK |
+@@ -872,16 +880,19 @@ int meson_crtc_create(struct meson_drm *priv)
+ 	} else {
+ 		meson_crtc->enable_osd1 = meson_crtc_enable_osd1;
+ 		meson_crtc->enable_vd1 = meson_crtc_enable_vd1;
+-		if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_GXM)) {
++		if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_GXL) ||
++		    meson_vpu_is_compatible(priv, VPU_COMPATIBLE_GXM)) {
+ 			meson_crtc->select_vd = meson_crtc_select_vd;
+ 			if (gx_video_vd2 < 0) {
+ 				struct device_node *di;
+ 
+-				di = of_find_compatible_node(NULL, NULL,
+-							     "amlogic,gxm-di");
++				di = of_find_matching_node(NULL,
++						meson_crtc_gx_di_match);
+ 				gx_video_vd2 = of_device_is_available(di);
+ 				of_node_put(di);
+ 			}
++		}
++		if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_GXM)) {
+ 			meson_crtc->enable_osd1_afbc =
+ 					meson_viu_gxm_enable_osd1_afbc;
+ 			meson_crtc->disable_osd1_afbc =
+-- 
+2.56.1
+
