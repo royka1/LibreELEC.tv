@@ -1,0 +1,51 @@
+From 5b6eabd0d6dbd45a801f10c611d669f0baaed442 Mon Sep 17 00:00:00 2001
+From: roy <397414+royka1@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 13:25:09 +0100
+Subject: [PATCH 246/246] media: amlogic: amvdec: add MPEG-4 Part 2 decoding on
+ GXL
+
+The MPEG-4 Part 2 support runs on GXM with the vendor's GXL firmware,
+gxl_xvid_multi.bin, on the VDEC_1 core that GXL shares; the codec code
+has no SoC-specific paths. Add the same format entry to the GXL table.
+Streams with B-VOPs or GMC are refused as on GXM, so they decode in
+software.
+
+Untested on GXL hardware.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../platform/amlogic/amvdec/amvdec_platform.c  | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/drivers/media/platform/amlogic/amvdec/amvdec_platform.c b/drivers/media/platform/amlogic/amvdec/amvdec_platform.c
+index 43708fa38..ee6343bfb 100644
+--- a/drivers/media/platform/amlogic/amvdec/amvdec_platform.c
++++ b/drivers/media/platform/amlogic/amvdec/amvdec_platform.c
+@@ -159,6 +159,24 @@ static const struct amvdec_format amvdec_formats_gxl[] = {
+ 		.firmware_path = "amrisc/amrisc_vc1.bin",
+ 		.pixfmts_cap = { V4L2_PIX_FMT_NV12M, 0 },
+ 		.flags = V4L2_FMT_FLAG_COMPRESSED,
++	}, {
++		.pixfmt = V4L2_PIX_FMT_MPEG4_SLICE,
++		.profile_ctrl = V4L2_CID_MPEG_VIDEO_MPEG4_PROFILE,
++		.default_profile = V4L2_MPEG_VIDEO_MPEG4_PROFILE_ADVANCED_SIMPLE,
++		.profiles = BIT(V4L2_MPEG_VIDEO_MPEG4_PROFILE_SIMPLE) |
++			    BIT(V4L2_MPEG_VIDEO_MPEG4_PROFILE_ADVANCED_SIMPLE),
++		.level_ctrl = V4L2_CID_MPEG_VIDEO_MPEG4_LEVEL,
++		.default_level = V4L2_MPEG_VIDEO_MPEG4_LEVEL_5,
++		.max_level = V4L2_MPEG_VIDEO_MPEG4_LEVEL_5,
++		.min_buffers = 4,
++		.max_buffers = 24,
++		.max_width = 1920,
++		.max_height = 1088,
++		.vdec_ops = &meson_amvdec_1_ops,
++		.codec_ops = &meson_amvdec_codec_mpeg4_ops,
++		.firmware_path = "meson/vdec/gxl_xvid_multi.bin",
++		.pixfmts_cap = { V4L2_PIX_FMT_NV12M, 0 },
++		.flags = V4L2_FMT_FLAG_COMPRESSED,
+ 	}, {
+ 		.pixfmt = V4L2_PIX_FMT_VP9_FRAME,
+ 		.profile_ctrl = V4L2_CID_MPEG_VIDEO_VP9_PROFILE,
+-- 
+2.56.1
+
