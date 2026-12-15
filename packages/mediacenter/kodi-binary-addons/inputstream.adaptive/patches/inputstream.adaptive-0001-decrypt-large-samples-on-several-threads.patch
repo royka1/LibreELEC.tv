@@ -229,7 +229,7 @@ index 2d4f89d..56de7d2 100644
  
  add_dir_sources(SOURCES HEADERS)
 diff --git a/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp b/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp
-index 80c1c0d..fc29118 100644
+index 80c1c0d..b4a8655 100644
 --- a/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp
 +++ b/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp
 @@ -8,12 +8,13 @@
@@ -280,7 +280,7 @@ index 80c1c0d..fc29118 100644
  
    m_cdmAdapter->AttachObserver(this);
  }
-@@ -557,6 +569,60 @@ void CWVCencSingleSampleDecrypter::SetInput(cdm::InputBuffer_2& cdmInputBuffer,
+@@ -557,6 +569,70 @@ void CWVCencSingleSampleDecrypter::SetInput(cdm::InputBuffer_2& cdmInputBuffer,
                              fragInfo.m_cryptoInfo.m_skipBlocks};
  }
  
@@ -293,9 +293,19 @@ index 80c1c0d..fc29118 100644
 +  std::atomic<cdm::Status> result{cdm::Status::kSuccess};
 +
 +  if (!m_workers)
-+    m_workers = std::make_unique<CWVDecryptWorkers>();
++  {
++    try
++    {
++      m_workers = std::make_unique<CWVDecryptWorkers>();
++    }
++    catch (const std::exception& e)
++    {
++      LOG::LogF(LOGERROR, "Cannot start the decryption threads: %s", e.what());
++      return cdm::Status::kDecryptError;
++    }
++  }
 +
-+  m_workers->Run(
++  const bool isCompleted = m_workers->Run(
 +      parts,
 +      [&](size_t part)
 +      {
@@ -335,13 +345,13 @@ index 80c1c0d..fc29118 100644
 +          result = status;
 +      });
 +
-+  return result;
++  return isCompleted ? result.load() : cdm::Status::kDecryptError;
 +}
 +
  /*----------------------------------------------------------------------
  |   CWVCencSingleSampleDecrypter::DecryptSampleData
  +---------------------------------------------------------------------*/
-@@ -772,7 +838,39 @@ AP4_Result CWVCencSingleSampleDecrypter::DecryptSampleData(AP4_UI32 poolId,
+@@ -772,7 +848,39 @@ AP4_Result CWVCencSingleSampleDecrypter::DecryptSampleData(AP4_UI32 poolId,
      cdmOut.SetDecryptedBuffer(&buf);
  
      CheckLicenseRenewal();
@@ -427,10 +437,10 @@ index 4b0004b..3962560 100644
  };
 diff --git a/src/decrypters/widevine/WVDecryptWorkers.cpp b/src/decrypters/widevine/WVDecryptWorkers.cpp
 new file mode 100644
-index 0000000..a43d839
+index 0000000..49ed1a9
 --- /dev/null
 +++ b/src/decrypters/widevine/WVDecryptWorkers.cpp
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,92 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  This file is part of Kodi - https://kodi.tv
@@ -442,6 +452,7 @@ index 0000000..a43d839
 +#include "WVDecryptWorkers.h"
 +
 +#include <algorithm>
++#include <exception>
 +
 +namespace
 +{
@@ -452,8 +463,18 @@ index 0000000..a43d839
 +{
 +  const unsigned int count = std::clamp(std::thread::hardware_concurrency(), 1U, MAX_THREADS);
 +
-+  for (unsigned int i = 0; i < count; ++i)
-+    m_threads.emplace_back(&CWVDecryptWorkers::Process, this);
++  m_threads.reserve(count);
++  try
++  {
++    for (unsigned int i = 0; i < count; ++i)
++      m_threads.emplace_back(&CWVDecryptWorkers::Process, this);
++  }
++  catch (const std::exception&)
++  {
++    // Continue with the threads that have been started, if any
++    if (m_threads.empty())
++      throw;
++  }
 +}
 +
 +CWVDecryptWorkers::~CWVDecryptWorkers()
@@ -467,7 +488,7 @@ index 0000000..a43d839
 +    thread.join();
 +}
 +
-+void CWVDecryptWorkers::Run(size_t jobs, const std::function<void(size_t)>& func)
++bool CWVDecryptWorkers::Run(size_t jobs, const std::function<void(size_t)>& func)
 +{
 +  std::lock_guard<std::mutex> runLock(m_runMutex);
 +  std::unique_lock<std::mutex> lock(m_mutex);
@@ -475,9 +496,11 @@ index 0000000..a43d839
 +  m_jobs = jobs;
 +  m_next = 0;
 +  m_pending = jobs;
++  m_isFailed = false;
 +  m_wake.notify_all();
 +  m_done.wait(lock, [this] { return m_pending == 0; });
 +  m_func = nullptr;
++  return !m_isFailed;
 +}
 +
 +void CWVDecryptWorkers::Process()
@@ -492,19 +515,30 @@ index 0000000..a43d839
 +    const size_t job = m_next++;
 +    const auto& func = *m_func;
 +    lock.unlock();
-+    func(job);
++    bool isFailed{false};
++    try
++    {
++      func(job);
++    }
++    catch (...)
++    {
++      // An exception must not leave the thread, Run reports the failure
++      isFailed = true;
++    }
 +    lock.lock();
 +
++    if (isFailed)
++      m_isFailed = true;
 +    if (--m_pending == 0)
 +      m_done.notify_all();
 +  }
 +}
 diff --git a/src/decrypters/widevine/WVDecryptWorkers.h b/src/decrypters/widevine/WVDecryptWorkers.h
 new file mode 100644
-index 0000000..91f9908
+index 0000000..9a2d8f9
 --- /dev/null
 +++ b/src/decrypters/widevine/WVDecryptWorkers.h
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,55 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  This file is part of Kodi - https://kodi.tv
@@ -530,6 +564,9 @@ index 0000000..91f9908
 +class ATTR_DLL_LOCAL CWVDecryptWorkers
 +{
 +public:
++  /*!
++   * \brief Start the threads. Throws an exception if not a single thread can be started.
++   */
 +  CWVDecryptWorkers();
 +  ~CWVDecryptWorkers();
 +
@@ -538,8 +575,9 @@ index 0000000..91f9908
 +
 +  /*!
 +   * \brief Call func(0) ... func(jobs - 1) on the workers and wait until all calls have returned.
++   * \return False if a call was ended by an exception, otherwise true.
 +   */
-+  void Run(size_t jobs, const std::function<void(size_t)>& func);
++  bool Run(size_t jobs, const std::function<void(size_t)>& func);
 +
 +private:
 +  void Process();
@@ -553,5 +591,6 @@ index 0000000..91f9908
 +  size_t m_jobs{0};
 +  size_t m_next{0};
 +  size_t m_pending{0};
++  bool m_isFailed{false};
 +  bool m_stop{false};
 +};
