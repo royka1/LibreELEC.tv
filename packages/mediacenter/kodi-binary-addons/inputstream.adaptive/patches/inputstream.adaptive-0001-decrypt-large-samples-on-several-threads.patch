@@ -1,0 +1,464 @@
+From: Roy <397414+royka1@users.noreply.github.com>
+Subject: [PATCH] widevine: decrypt large samples on several threads
+
+The software Widevine CDM decrypts on the calling thread, and its recent
+versions need about three times as much CPU time as older ones on CPUs
+with a small L2 cache. One core is then too slow for high bitrates: an
+Amlogic S912 (Cortex-A53, 256 KB L2) plays an 18 Mbit/s 1080p stream with
+CDM 4.10.3112.0 at less than half speed.
+
+AES-CTR can start at any block, so cut the encrypted data of a sample in
+parts of 8 KB and decrypt them on up to four threads. The adapter allowed
+one Decrypt call at a time because of the shared pointer to the output
+buffer; make that pointer thread local and add DecryptConcurrent.
+
+The CDM interface does not promise that this works. Compare the first
+samples of each session with a normal decryption, and go back to that
+after a difference or an error.
+
+Samples under 16 KB and AES-CBC (cbcs) streams are decrypted as before.
+
+diff --git a/lib/cdm/cdm/media/cdm/cdm_adapter.cc b/lib/cdm/cdm/media/cdm/cdm_adapter.cc
+index 57101c2..665800f 100644
+--- a/lib/cdm/cdm/media/cdm/cdm_adapter.cc
++++ b/lib/cdm/cdm/media/cdm/cdm_adapter.cc
+@@ -166,6 +166,8 @@ cdm::VideoDecoderConfig_2 ToVideoDecoderConfig_2(
+ /*******************************         CdmAdapter        ****************************************/
+ 
+ 
++thread_local cdm::Buffer* CdmAdapter::active_buffer_{nullptr};
++
+ CdmAdapter::CdmAdapter(
+   const std::string& key_system,
+   const std::string& cdm_path,
+@@ -465,8 +467,24 @@ cdm::Status CdmAdapter::Decrypt(const cdm::InputBuffer_2& encrypted_buffer,
+   //widewine stopps if some seconds (5??) are fetched too fast
+   //std::this_thread::sleep_for(std::chrono::milliseconds(5));
+ 
+-  std::lock_guard<std::mutex> lock(decrypt_mutex_);
++  std::lock_guard<std::shared_mutex> lock(decrypt_mutex_);
++
++  return DecryptUnlocked(encrypted_buffer, decrypted_buffer, streamType);
++}
++
++cdm::Status CdmAdapter::DecryptConcurrent(const cdm::InputBuffer_2& encrypted_buffer,
++                                          cdm::DecryptedBlock* decrypted_buffer,
++                                          cdm::StreamType streamType)
++{
++  std::shared_lock<std::shared_mutex> lock(decrypt_mutex_);
++
++  return DecryptUnlocked(encrypted_buffer, decrypted_buffer, streamType);
++}
+ 
++cdm::Status CdmAdapter::DecryptUnlocked(const cdm::InputBuffer_2& encrypted_buffer,
++                                        cdm::DecryptedBlock* decrypted_buffer,
++                                        cdm::StreamType streamType)
++{
+   active_buffer_ = decrypted_buffer->DecryptedBuffer();
+   cdm::Status ret{cdm::Status::kDecryptError};
+ 
+@@ -538,7 +556,7 @@ void CdmAdapter::ResetDecoder(cdm::StreamType decoder_type)
+ cdm::Status CdmAdapter::DecryptAndDecodeFrame(const cdm::InputBuffer_2& encrypted_buffer,
+   CdmVideoFrame* video_frame)
+ {
+-  std::lock_guard<std::mutex> lock(decrypt_mutex_);
++  std::lock_guard<std::shared_mutex> lock(decrypt_mutex_);
+   cdm::Status ret(cdm::kDeferredInitialization);
+ 
+   if (cdm12_)
+@@ -555,7 +573,7 @@ cdm::Status CdmAdapter::DecryptAndDecodeFrame(const cdm::InputBuffer_2& encrypte
+ cdm::Status CdmAdapter::DecryptAndDecodeSamples(const cdm::InputBuffer_2& encrypted_buffer,
+   cdm::AudioFrames* audio_frames)
+ {
+-  std::lock_guard<std::mutex> lock(decrypt_mutex_);
++  std::lock_guard<std::shared_mutex> lock(decrypt_mutex_);
+   if (cdm12_)
+     return cdm12_->DecryptAndDecodeSamples(encrypted_buffer, audio_frames);
+   else if (cdm11_)
+diff --git a/lib/cdm/cdm/media/cdm/cdm_adapter.h b/lib/cdm/cdm/media/cdm/cdm_adapter.h
+index 333b347..b542acd 100644
+--- a/lib/cdm/cdm/media/cdm/cdm_adapter.h
++++ b/lib/cdm/cdm/media/cdm/cdm_adapter.h
+@@ -20,6 +20,7 @@
+ #include <inttypes.h>
+ #include <memory>
+ #include <mutex>
++#include <shared_mutex>
+ #include <string>
+ #include <unordered_map>
+ #include <vector>
+@@ -147,6 +148,11 @@ class CdmAdapter : public std::enable_shared_from_this<CdmAdapter>,
+                       cdm::DecryptedBlock* decrypted_buffer,
+                       cdm::StreamType streamType = cdm::StreamType::kStreamTypeVideo);
+ 
++  // As Decrypt, but can be called by several threads at the same time
++  cdm::Status DecryptConcurrent(const cdm::InputBuffer_2& encrypted_buffer,
++                                cdm::DecryptedBlock* decrypted_buffer,
++                                cdm::StreamType streamType);
++
+   cdm::Status InitializeAudioDecoder(
+ 		const cdm::AudioDecoderConfig_2& audio_decoder_config);
+ 
+@@ -274,6 +280,10 @@ private:
+   void SendOnKeyStatusChange(const std::string& sessionId,
+                              const std::vector<CdmAdapterClient::KeyInfo>& keysInfo);
+ 
++  cdm::Status DecryptUnlocked(const cdm::InputBuffer_2& encrypted_buffer,
++                              cdm::DecryptedBlock* decrypted_buffer,
++                              cdm::StreamType streamType);
++
+   // Keep a reference to the CDM.
+   base::NativeLibrary library_{nullptr};
+ 
+@@ -281,7 +291,8 @@ private:
+   std::string cdm_base_path_;
+   CdmAdapterClient* client_{nullptr};
+   std::mutex client_mutex_;
+-  std::mutex decrypt_mutex_;
++  // Exclusive: one call at a time. Shared: DecryptConcurrent.
++  std::shared_mutex decrypt_mutex_;
+   std::mutex m_closeSessionMutex;
+   std::atomic<bool> m_isClosingSession;
+   std::condition_variable m_sessionClosingCond;
+@@ -290,7 +301,8 @@ private:
+   std::string key_system_;
+   CdmConfig cdm_config_;
+ 
+-  cdm::Buffer* active_buffer_{nullptr};
++  // The output buffer of the call in progress on this thread
++  static thread_local cdm::Buffer* active_buffer_;
+ 
+   std::promise<void> m_initPromise;
+   std::future<void> m_initFuture;
+diff --git a/src/decrypters/widevine/CMakeLists.txt b/src/decrypters/widevine/CMakeLists.txt
+index 2d4f89d..56de7d2 100644
+--- a/src/decrypters/widevine/CMakeLists.txt
++++ b/src/decrypters/widevine/CMakeLists.txt
+@@ -4,6 +4,7 @@ set(SOURCES
+   CdmFixedBuffer.cpp
+   WVDecrypter.cpp
+   CdmTypeConversion.cpp
++  WVDecryptWorkers.cpp
+ )
+ 
+ set(HEADERS
+@@ -12,6 +13,7 @@ set(HEADERS
+   CdmFixedBuffer.h
+   WVDecrypter.h
+   CdmTypeConversion.h
++  WVDecryptWorkers.h
+ )
+ 
+ add_dir_sources(SOURCES HEADERS)
+diff --git a/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp b/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp
+index 80c1c0d..abd908e 100644
+--- a/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp
++++ b/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp
+@@ -14,6 +14,7 @@
+ #include "CdmFixedBuffer.h"
+ #include "CdmTypeConversion.h"
+ #include "WVCdmAdapter.h"
++#include "WVDecryptWorkers.h"
+ #include "cdm/media/cdm/cdm_adapter.h"
+ #include "decrypters/Helpers.h"
+ #include "utils/Base64Utils.h"
+@@ -25,6 +26,9 @@
+ #include "utils/Utils.h"
+ #include "utils/log.h"
+ 
++#include <algorithm>
++#include <atomic>
++#include <cstring>
+ #include <mutex>
+ #include <thread>
+ 
+@@ -36,6 +40,13 @@ namespace
+ constexpr size_t DECRYPTION_SVP_MARGIN = 64;
+ #endif
+ 
++constexpr size_t AES_BLOCK_SIZE = 16;
++// Size of the parts decrypted at the same time, must be a multiple of AES_BLOCK_SIZE.
++// With smaller parts the fixed cost of each CDM call outweighs the gain.
++constexpr size_t PART_SIZE = 8 * 1024;
++// Number of samples to compare with the result of a normal decryption
++constexpr unsigned int PARTS_CHECKS = 3;
++
+ cdm::StreamType ToCdmStreamType(DRM::DRMMediaType stream_type)
+ {
+   switch (stream_type)
+@@ -557,6 +568,61 @@ void CWVCencSingleSampleDecrypter::SetInput(cdm::InputBuffer_2& cdmInputBuffer,
+                             fragInfo.m_cryptoInfo.m_skipBlocks};
+ }
+ 
++cdm::Status CWVCencSingleSampleDecrypter::DecryptParts(const uint8_t* iv,
++                                                       const FINFO& fragInfo,
++                                                       cdm::StreamType streamType)
++{
++  const size_t size = m_decryptIn.GetDataSize();
++  const size_t parts = (size + PART_SIZE - 1) / PART_SIZE;
++  std::atomic<cdm::Status> result{cdm::Status::kSuccess};
++
++  if (!m_workers)
++    m_workers = std::make_unique<CWVDecryptWorkers>();
++
++  m_workers->Run(
++      parts,
++      [&](size_t part)
++      {
++        const size_t pos = part * PART_SIZE;
++        const size_t partLen = std::min(PART_SIZE, size - pos);
++
++        // The counter of the first block of this part: the last 8 bytes of the IV are a
++        // big-endian block counter, that wraps without a carry to the first 8 bytes
++        uint8_t partIv[AES_BLOCK_SIZE];
++        std::memcpy(partIv, iv, AES_BLOCK_SIZE);
++        uint64_t counter{0};
++        for (size_t i = 8; i < AES_BLOCK_SIZE; ++i)
++          counter = (counter << 8) | iv[i];
++        counter += pos / AES_BLOCK_SIZE;
++        for (size_t i = AES_BLOCK_SIZE; i-- > 8; counter >>= 8)
++          partIv[i] = static_cast<uint8_t>(counter);
++
++        AP4_DataBuffer in;
++        AP4_DataBuffer out;
++        in.SetData(m_decryptIn.GetData() + pos, static_cast<AP4_Size>(partLen));
++        out.SetDataSize(static_cast<AP4_Size>(partLen));
++
++        const std::vector<cdm::SubsampleEntry> subsamples{{0, static_cast<uint32_t>(partLen)}};
++        cdm::InputBuffer_2 cdmIn;
++        SetInput(cdmIn, in, 1, partIv, fragInfo, subsamples);
++        CdmBuffer buf = &out;
++        CdmDecryptedBlock cdmOut;
++        cdmOut.SetDecryptedBuffer(&buf);
++
++        cdm::Status status =
++            m_cdmAdapter->GetCDM()->DecryptConcurrent(cdmIn, &cdmOut, streamType);
++        if (status == cdm::Status::kSuccess && out.GetDataSize() != partLen)
++          status = cdm::Status::kDecryptError;
++
++        if (status == cdm::Status::kSuccess)
++          std::memcpy(m_decryptOut.UseData() + pos, out.GetData(), partLen);
++        else
++          result = status;
++      });
++
++  return result;
++}
++
+ /*----------------------------------------------------------------------
+ |   CWVCencSingleSampleDecrypter::DecryptSampleData
+ +---------------------------------------------------------------------*/
+@@ -772,7 +838,39 @@ AP4_Result CWVCencSingleSampleDecrypter::DecryptSampleData(AP4_UI32 poolId,
+     cdmOut.SetDecryptedBuffer(&buf);
+ 
+     CheckLicenseRenewal();
+-    ret = m_cdmAdapter->GetCDM()->Decrypt(cdmIn, &cdmOut, ToCdmStreamType(streamType));
++    ret = cdm::Status::kDecryptError;
++    const bool useParts =
++        m_isPartsAllowed && !useCbcDecrypt && m_decryptIn.GetDataSize() >= 2 * PART_SIZE;
++
++    if (useParts)
++      ret = DecryptParts(iv, fragInfo, ToCdmStreamType(streamType));
++
++    if (!useParts || ret != cdm::Status::kSuccess || m_partsChecked < PARTS_CHECKS)
++    {
++      // The CDM interface does not promise that it can be called by several threads, so check
++      // the first results, and on a difference or an error continue without parts
++      AP4_DataBuffer partsOut;
++      const cdm::Status partsRet = ret;
++      if (useParts)
++        partsOut.SetData(m_decryptOut.GetData(), m_decryptOut.GetDataSize());
++
++      ret = m_cdmAdapter->GetCDM()->Decrypt(cdmIn, &cdmOut, ToCdmStreamType(streamType));
++
++      if (useParts && ret == cdm::Status::kSuccess)
++      {
++        ++m_partsChecked;
++        if (partsRet != cdm::Status::kSuccess ||
++            partsOut.GetDataSize() != m_decryptOut.GetDataSize() ||
++            std::memcmp(partsOut.GetData(), m_decryptOut.GetData(), partsOut.GetDataSize()) != 0)
++        {
++          LOG::LogF(LOGWARNING, "Decryption on several threads failed (status %d), disabled",
++                    static_cast<int>(partsRet));
++          m_isPartsAllowed = false;
++        }
++        else if (m_partsChecked == PARTS_CHECKS)
++          LOG::LogF(LOGDEBUG, "Decryption on several threads enabled");
++      }
++    }
+ 
+     if (ret == cdm::Status::kSuccess)
+     {
+diff --git a/src/decrypters/widevine/WVCencSingleSampleDecrypter.h b/src/decrypters/widevine/WVCencSingleSampleDecrypter.h
+index 4b0004b..228c9ef 100644
+--- a/src/decrypters/widevine/WVCencSingleSampleDecrypter.h
++++ b/src/decrypters/widevine/WVCencSingleSampleDecrypter.h
+@@ -14,6 +14,7 @@
+ #include "decrypters/IDecrypter.h"
+ 
+ #include <list>
++#include <memory>
+ #include <mutex>
+ #include <optional>
+ 
+@@ -23,6 +24,8 @@ class CdmAdapter;
+ class CdmVideoFrame;
+ }
+ 
++class CWVDecryptWorkers;
++
+ using namespace DRM;
+ 
+ class ATTR_DLL_LOCAL CWVCencSingleSampleDecrypter : public Adaptive_CencSingleSampleDecrypter,
+@@ -138,6 +141,11 @@ private:
+                 const uint8_t* iv,
+                 const FINFO& fragInfo,
+                 const std::vector<cdm::SubsampleEntry>& subsamples);
++  /*!
++   * \brief Decrypt m_decryptIn (AES-CTR) to m_decryptOut in parts on several threads, because
++   *        the CDM uses one CPU core per call, that can be too slow for high bitrates.
++   */
++  cdm::Status DecryptParts(const uint8_t* iv, const FINFO& fragInfo, cdm::StreamType streamType);
+   AP4_Result ConvertToAnnexBandInject(AP4_DataBuffer& dataIn,
+                                       AP4_DataBuffer& dataOut,
+                                       unsigned int subsampleCount,
+@@ -157,4 +165,9 @@ private:
+ 
+   std::optional<cdm::VideoDecoderConfig_3> m_currentVideoDecConfig;
+   bool m_isTestingCapabilities{false};
++
++  // Decryption in parts
++  std::unique_ptr<CWVDecryptWorkers> m_workers;
++  unsigned int m_partsChecked{0};
++  bool m_isPartsAllowed{true};
+ };
+diff --git a/src/decrypters/widevine/WVDecryptWorkers.cpp b/src/decrypters/widevine/WVDecryptWorkers.cpp
+new file mode 100644
+index 0000000..a43d839
+--- /dev/null
++++ b/src/decrypters/widevine/WVDecryptWorkers.cpp
+@@ -0,0 +1,68 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "WVDecryptWorkers.h"
++
++#include <algorithm>
++
++namespace
++{
++constexpr unsigned int MAX_THREADS = 4;
++} // unnamed namespace
++
++CWVDecryptWorkers::CWVDecryptWorkers()
++{
++  const unsigned int count = std::clamp(std::thread::hardware_concurrency(), 1U, MAX_THREADS);
++
++  for (unsigned int i = 0; i < count; ++i)
++    m_threads.emplace_back(&CWVDecryptWorkers::Process, this);
++}
++
++CWVDecryptWorkers::~CWVDecryptWorkers()
++{
++  {
++    std::lock_guard<std::mutex> lock(m_mutex);
++    m_stop = true;
++  }
++  m_wake.notify_all();
++  for (auto& thread : m_threads)
++    thread.join();
++}
++
++void CWVDecryptWorkers::Run(size_t jobs, const std::function<void(size_t)>& func)
++{
++  std::lock_guard<std::mutex> runLock(m_runMutex);
++  std::unique_lock<std::mutex> lock(m_mutex);
++  m_func = &func;
++  m_jobs = jobs;
++  m_next = 0;
++  m_pending = jobs;
++  m_wake.notify_all();
++  m_done.wait(lock, [this] { return m_pending == 0; });
++  m_func = nullptr;
++}
++
++void CWVDecryptWorkers::Process()
++{
++  std::unique_lock<std::mutex> lock(m_mutex);
++  while (true)
++  {
++    m_wake.wait(lock, [this] { return m_stop || (m_func && m_next < m_jobs); });
++    if (m_stop)
++      return;
++
++    const size_t job = m_next++;
++    const auto& func = *m_func;
++    lock.unlock();
++    func(job);
++    lock.lock();
++
++    if (--m_pending == 0)
++      m_done.notify_all();
++  }
++}
+diff --git a/src/decrypters/widevine/WVDecryptWorkers.h b/src/decrypters/widevine/WVDecryptWorkers.h
+new file mode 100644
+index 0000000..91f9908
+--- /dev/null
++++ b/src/decrypters/widevine/WVDecryptWorkers.h
+@@ -0,0 +1,50 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <condition_variable>
++#include <cstddef>
++#include <functional>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#include <kodi/AddonBase.h>
++
++/*!
++ * \brief Worker threads to decrypt parts of one sample at the same time.
++ */
++class ATTR_DLL_LOCAL CWVDecryptWorkers
++{
++public:
++  CWVDecryptWorkers();
++  ~CWVDecryptWorkers();
++
++  CWVDecryptWorkers(const CWVDecryptWorkers&) = delete;
++  CWVDecryptWorkers& operator=(const CWVDecryptWorkers&) = delete;
++
++  /*!
++   * \brief Call func(0) ... func(jobs - 1) on the workers and wait until all calls have returned.
++   */
++  void Run(size_t jobs, const std::function<void(size_t)>& func);
++
++private:
++  void Process();
++
++  std::vector<std::thread> m_threads;
++  std::mutex m_runMutex; // One Run at a time
++  std::mutex m_mutex; // Protects the members below
++  std::condition_variable m_wake;
++  std::condition_variable m_done;
++  const std::function<void(size_t)>* m_func{nullptr};
++  size_t m_jobs{0};
++  size_t m_next{0};
++  size_t m_pending{0};
++  bool m_stop{false};
++};
