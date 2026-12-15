@@ -18,6 +18,53 @@ after a difference or an error.
 
 Samples under 16 KB and AES-CBC (cbcs) streams are decrypted as before.
 
+The add-on setting "Decrypt video on several CPU cores" (Expert, group
+Widevine) switches this off. It is on by default here.
+
+diff --git a/inputstream.adaptive/resources/language/resource.language.en_gb/strings.po b/inputstream.adaptive/resources/language/resource.language.en_gb/strings.po
+index bfb2c4e..d33e045 100644
+--- a/inputstream.adaptive/resources/language/resource.language.en_gb/strings.po
++++ b/inputstream.adaptive/resources/language/resource.language.en_gb/strings.po
+@@ -235,7 +235,17 @@ msgctxt "#30204"
+ msgid "Decrypter path"
+ msgstr ""
+ 
+-#empty strings from id 30205 to 30208
++#. Widevine decrypter setting
++msgctxt "#30205"
++msgid "Decrypt video on several CPU cores"
++msgstr ""
++
++#. Description of setting with label #30205
++msgctxt "#30206"
++msgid "Can solve stuttering or buffering of high bitrate Widevine streams on devices with slow CPU cores, at the cost of a higher CPU usage. Not all Widevine versions may support this, if a problem is detected a single CPU core is used. Takes effect on the next playback."
++msgstr ""
++
++#empty strings from id 30207 to 30208
+ 
+ #. Item list value of setting with label #30172
+ msgctxt "#30209"
+diff --git a/inputstream.adaptive/resources/settings.xml.in b/inputstream.adaptive/resources/settings.xml.in
+index f8d5623..11e9a2f 100644
+--- a/inputstream.adaptive/resources/settings.xml.in
++++ b/inputstream.adaptive/resources/settings.xml.in
+@@ -255,6 +255,16 @@
+           </dependencies>
+           <control type="edit" format="string" />
+         </setting>
++        <setting id="widevine.multithread" type="boolean" label="30205" help="30206">
++          <level>2</level>
++          <default>true</default>
++          <dependencies>
++            <dependency type="visible">
++              <condition on="property" name="InfoBool" operator="!is">system.platform.android</condition>
++            </dependency>
++          </dependencies>
++          <control type="toggle" />
++        </setting>
+       </group>
+       <group id="overrides" label="30236">
+         <setting id="overrides.ignore.screen.res.change" type="boolean" label="30202" help="30203">
 diff --git a/lib/cdm/cdm/media/cdm/cdm_adapter.cc b/lib/cdm/cdm/media/cdm/cdm_adapter.cc
 index 57101c2..665800f 100644
 --- a/lib/cdm/cdm/media/cdm/cdm_adapter.cc
@@ -76,7 +123,7 @@ index 57101c2..665800f 100644
      return cdm12_->DecryptAndDecodeSamples(encrypted_buffer, audio_frames);
    else if (cdm11_)
 diff --git a/lib/cdm/cdm/media/cdm/cdm_adapter.h b/lib/cdm/cdm/media/cdm/cdm_adapter.h
-index 333b347..b542acd 100644
+index 333b347..9288911 100644
 --- a/lib/cdm/cdm/media/cdm/cdm_adapter.h
 +++ b/lib/cdm/cdm/media/cdm/cdm_adapter.h
 @@ -20,6 +20,7 @@
@@ -87,19 +134,22 @@ index 333b347..b542acd 100644
  #include <string>
  #include <unordered_map>
  #include <vector>
-@@ -147,6 +148,11 @@ class CdmAdapter : public std::enable_shared_from_this<CdmAdapter>,
+@@ -147,8 +148,12 @@ class CdmAdapter : public std::enable_shared_from_this<CdmAdapter>,
                        cdm::DecryptedBlock* decrypted_buffer,
                        cdm::StreamType streamType = cdm::StreamType::kStreamTypeVideo);
  
-+  // As Decrypt, but can be called by several threads at the same time
-+  cdm::Status DecryptConcurrent(const cdm::InputBuffer_2& encrypted_buffer,
-+                                cdm::DecryptedBlock* decrypted_buffer,
-+                                cdm::StreamType streamType);
+-  cdm::Status InitializeAudioDecoder(
+-		const cdm::AudioDecoderConfig_2& audio_decoder_config);
++        // As Decrypt, but can be called by several threads at the same time
++        cdm::Status DecryptConcurrent(const cdm::InputBuffer_2& encrypted_buffer,
++                                      cdm::DecryptedBlock* decrypted_buffer,
++                                      cdm::StreamType streamType);
 +
-   cdm::Status InitializeAudioDecoder(
- 		const cdm::AudioDecoderConfig_2& audio_decoder_config);
++        cdm::Status InitializeAudioDecoder(const cdm::AudioDecoderConfig_2& audio_decoder_config);
  
-@@ -274,6 +280,10 @@ private:
+ 	cdm::Status InitializeVideoDecoder(
+ 		const cdm::VideoDecoderConfig_3& video_decoder_config);
+@@ -274,6 +279,10 @@ private:
    void SendOnKeyStatusChange(const std::string& sessionId,
                               const std::vector<CdmAdapterClient::KeyInfo>& keysInfo);
  
@@ -110,7 +160,7 @@ index 333b347..b542acd 100644
    // Keep a reference to the CDM.
    base::NativeLibrary library_{nullptr};
  
-@@ -281,7 +291,8 @@ private:
+@@ -281,7 +290,8 @@ private:
    std::string cdm_base_path_;
    CdmAdapterClient* client_{nullptr};
    std::mutex client_mutex_;
@@ -120,7 +170,7 @@ index 333b347..b542acd 100644
    std::mutex m_closeSessionMutex;
    std::atomic<bool> m_isClosingSession;
    std::condition_variable m_sessionClosingCond;
-@@ -290,7 +301,8 @@ private:
+@@ -290,7 +300,8 @@ private:
    std::string key_system_;
    CdmConfig cdm_config_;
  
@@ -130,6 +180,34 @@ index 333b347..b542acd 100644
  
    std::promise<void> m_initPromise;
    std::future<void> m_initFuture;
+diff --git a/src/CompSettings.cpp b/src/CompSettings.cpp
+index 9bc4b3f..07c8473 100644
+--- a/src/CompSettings.cpp
++++ b/src/CompSettings.cpp
+@@ -137,6 +137,11 @@ std::string ADP::SETTINGS::CCompSettings::GetDecrypterPath() const
+   return kodi::vfs::TranslateSpecialProtocol(kodi::addon::GetSettingString("DECRYPTERPATH"));
+ }
+ 
++bool ADP::SETTINGS::CCompSettings::IsWidevineMultiThread() const
++{
++  return kodi::addon::GetSettingBoolean("widevine.multithread");
++}
++
+ bool ADP::SETTINGS::CCompSettings::IsDebugLicense() const
+ {
+   return GetCacheBool("debug.save.license");
+diff --git a/src/CompSettings.h b/src/CompSettings.h
+index 60a09d0..dfcf733 100644
+--- a/src/CompSettings.h
++++ b/src/CompSettings.h
+@@ -72,6 +72,7 @@ public:
+ 
+   bool IsDisableSecureDecoder() const;
+   std::string GetDecrypterPath() const; // Widevine decrypter binary path
++  bool IsWidevineMultiThread() const; // Decrypt Widevine samples on several threads
+ 
+   bool IsDebugLicense() const;
+   bool IsDebugManifest() const;
 diff --git a/src/decrypters/widevine/CMakeLists.txt b/src/decrypters/widevine/CMakeLists.txt
 index 2d4f89d..56de7d2 100644
 --- a/src/decrypters/widevine/CMakeLists.txt
@@ -151,12 +229,20 @@ index 2d4f89d..56de7d2 100644
  
  add_dir_sources(SOURCES HEADERS)
 diff --git a/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp b/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp
-index 80c1c0d..abd908e 100644
+index 80c1c0d..fc29118 100644
 --- a/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp
 +++ b/src/decrypters/widevine/WVCencSingleSampleDecrypter.cpp
-@@ -14,6 +14,7 @@
+@@ -8,12 +8,13 @@
+ 
+ #include "WVCencSingleSampleDecrypter.h"
+ 
+-#include "CompSettings.h"
+-#include "SrvBroker.h"
+ #include "CdmDecryptedBlock.h"
  #include "CdmFixedBuffer.h"
  #include "CdmTypeConversion.h"
++#include "CompSettings.h"
++#include "SrvBroker.h"
  #include "WVCdmAdapter.h"
 +#include "WVDecryptWorkers.h"
  #include "cdm/media/cdm/cdm_adapter.h"
@@ -186,7 +272,15 @@ index 80c1c0d..abd908e 100644
  cdm::StreamType ToCdmStreamType(DRM::DRMMediaType stream_type)
  {
    switch (stream_type)
-@@ -557,6 +568,61 @@ void CWVCencSingleSampleDecrypter::SetInput(cdm::InputBuffer_2& cdmInputBuffer,
+@@ -72,6 +83,7 @@ CWVCencSingleSampleDecrypter::CWVCencSingleSampleDecrypter(
+     m_EncryptionMode(cryptoMode)
+ {
+   SetParentIsOwner(false);
++  m_isPartsAllowed = CSrvBroker::GetSettings().IsWidevineMultiThread();
+ 
+   m_cdmAdapter->AttachObserver(this);
+ }
+@@ -557,6 +569,60 @@ void CWVCencSingleSampleDecrypter::SetInput(cdm::InputBuffer_2& cdmInputBuffer,
                              fragInfo.m_cryptoInfo.m_skipBlocks};
  }
  
@@ -231,8 +325,7 @@ index 80c1c0d..abd908e 100644
 +        CdmDecryptedBlock cdmOut;
 +        cdmOut.SetDecryptedBuffer(&buf);
 +
-+        cdm::Status status =
-+            m_cdmAdapter->GetCDM()->DecryptConcurrent(cdmIn, &cdmOut, streamType);
++        cdm::Status status = m_cdmAdapter->GetCDM()->DecryptConcurrent(cdmIn, &cdmOut, streamType);
 +        if (status == cdm::Status::kSuccess && out.GetDataSize() != partLen)
 +          status = cdm::Status::kDecryptError;
 +
@@ -290,7 +383,7 @@ index 80c1c0d..abd908e 100644
      if (ret == cdm::Status::kSuccess)
      {
 diff --git a/src/decrypters/widevine/WVCencSingleSampleDecrypter.h b/src/decrypters/widevine/WVCencSingleSampleDecrypter.h
-index 4b0004b..228c9ef 100644
+index 4b0004b..3962560 100644
 --- a/src/decrypters/widevine/WVCencSingleSampleDecrypter.h
 +++ b/src/decrypters/widevine/WVCencSingleSampleDecrypter.h
 @@ -14,6 +14,7 @@
@@ -330,7 +423,7 @@ index 4b0004b..228c9ef 100644
 +  // Decryption in parts
 +  std::unique_ptr<CWVDecryptWorkers> m_workers;
 +  unsigned int m_partsChecked{0};
-+  bool m_isPartsAllowed{true};
++  bool m_isPartsAllowed{false};
  };
 diff --git a/src/decrypters/widevine/WVDecryptWorkers.cpp b/src/decrypters/widevine/WVDecryptWorkers.cpp
 new file mode 100644
