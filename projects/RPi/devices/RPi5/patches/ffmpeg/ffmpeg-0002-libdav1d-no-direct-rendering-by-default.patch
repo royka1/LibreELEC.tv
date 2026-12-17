@@ -1,0 +1,28 @@
+From: royka1 <397414+royka1@users.noreply.github.com>
+Subject: [PATCH] libdav1d: no direct rendering by default on the Raspberry Pi 5
+
+Kodi's video buffers come from CMA on the Raspberry Pi 5. Several dav1d
+threads writing to CMA buffers get about half the bandwidth they get to
+ordinary memory there (1750 vs 3490 MB/s measured), probably because CMA
+lies in one of the fake NUMA nodes that the Pi 5 interleaves memory
+across. Decoding 4K AV1 straight into those buffers halves the frame
+rate, so decode into dav1d's own memory and copy each frame once, as
+without this patch set. Adaptive frame skipping is unaffected.
+
+Kodi used the system heap on the Pi 5 for a while (LibreELEC #9363), but
+that was reverted (#10258) because of picture corruption with 4K50/60
+video while an OSD is shown.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/libavcodec/libdav1d.c
++++ b/libavcodec/libdav1d.c
+@@ -828,7 +828,7 @@
+     { "filmgrain", "Apply Film Grain", OFFSET(apply_grain), AV_OPT_TYPE_BOOL, { .i64 = -1 }, -1, 1, VD | AV_OPT_FLAG_DEPRECATED },
+     { "oppoint",  "Select an operating point of the scalable bitstream", OFFSET(operating_point), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 31, VD },
+     { "alllayers", "Output all spatial layers", OFFSET(all_layers), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VD },
+-    { "dr", "Decode into the buffers of a custom get_buffer2()", OFFSET(dr), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VD },
++    { "dr", "Decode into the buffers of a custom get_buffer2()", OFFSET(dr), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VD },
+ #ifdef DAV1D_HAVE_FRAME_SKIP
+     { "adaptive", "When decoding cannot keep up, drop the in-loop filters, then decode at half the frame rate", OFFSET(adaptive), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VD },
+     { "adaptive_max", "Highest adaptive step (1: in-loop filters off, 2: frame skipping)", OFFSET(adapt_max), AV_OPT_TYPE_INT, { .i64 = 2 }, 0, 2, VD },

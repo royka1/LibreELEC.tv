@@ -1,0 +1,111 @@
+From: royka1 <397414+royka1@users.noreply.github.com>
+Subject: [PATCH] RPi5: video buffers in system memory, AV1 decoded straight into them
+
+The Raspberry Pi 5 display reads through an IOMMU, so video buffers need no
+contiguous memory. With the fake NUMA nodes of the bootloader, several
+decoder threads writing to CMA get about half the bandwidth they get to
+system memory (1750 vs 3490 MB/s measured).
+
+Allocate video buffers from the system heap first, and let libdav1d decode
+straight into them (its "dr" option, off by default in this build). Keep
+CMA, and the copy, with a bootloader older than 2025-11-05: LibreELEC saw
+picture corruption with system memory, 4K50/60 video and an OSD there
+(#10258). With bootloader 2026-12-02 and an OSD open during 4K60 AV1
+playback, no corruption was seen.
+
+4K60 AV1 heavy scene on a 4K60 display: 30.0 fps evenly (frame skipping)
+at 74% CPU, against 31.7 fps with 71 frames held 3 refreshes or longer at
+90% CPU when decoding elsewhere and copying into CMA (measured with the
+older bootloader).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/xbmc/utils/DMAHeapBufferObject.h
++++ b/xbmc/utils/DMAHeapBufferObject.h
+@@ -22,6 +22,8 @@
+   // Registration
+   static std::unique_ptr<CBufferObject> Create();
+   static void Register();
++  // the buffers come from the "system" heap (not contiguous)
++  static bool UsesSystemHeap();
+ 
+   // IBufferObject overrides via CBufferObject
+   bool CreateBufferObject(uint32_t format, uint32_t width, uint32_t height) override;
+--- a/xbmc/utils/DMAHeapBufferObject.cpp
++++ b/xbmc/utils/DMAHeapBufferObject.cpp
+@@ -13,6 +13,9 @@
+ #include "utils/log.h"
+ 
+ #include <array>
++#include <cstring>
++#include <fstream>
++#include <string>
+ 
+ #include <drm_fourcc.h>
+ #include <fcntl.h>
+@@ -32,8 +35,29 @@
+ 
+ static const char* DMA_HEAP_PATH;
+ 
++// Raspberry Pi 5: the display reads through an IOMMU, so video buffers need
++// no contiguous memory, and with the fake NUMA nodes that the bootloader sets
++// up, multi-threaded writes reach about twice the bandwidth in system memory
++// as in CMA. Prefer the system heap, except with a bootloader older than
++// 2025-11-05 (fake NUMA without iommu_dma_numa_policy): LibreELEC saw picture
++// corruption with system memory, 4K50/60 video and an OSD on those (#10258).
++bool PreferSystemHeap()
++{
++  std::ifstream file("/proc/cmdline");
++  std::string cmdline;
++  std::getline(file, cmdline);
++  if (cmdline.find("numa=fake") == std::string::npos)
++    return true;
++  return cmdline.find("iommu_dma_numa_policy=interleave") != std::string::npos;
++}
++
+ } // namespace
+ 
++bool CDMAHeapBufferObject::UsesSystemHeap()
++{
++  return DMA_HEAP_PATH && strcmp(DMA_HEAP_PATH, "/dev/dma_heap/system") == 0;
++}
++
+ std::unique_ptr<CBufferObject> CDMAHeapBufferObject::Create()
+ {
+   return std::make_unique<CDMAHeapBufferObject>();
+@@ -41,6 +65,9 @@
+ 
+ void CDMAHeapBufferObject::Register()
+ {
++  if (PreferSystemHeap())
++    std::swap(DMA_HEAP_PATHS[1], DMA_HEAP_PATHS[2]);
++
+   for (auto path : DMA_HEAP_PATHS)
+   {
+     int fd = open(path, O_RDWR);
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
+@@ -21,6 +21,9 @@
+ #include "utils/CPUInfo.h"
+ #include "utils/StringUtils.h"
+ #include "utils/SystemInfo.h"
++#if defined(HAVE_LINUX_DMA_HEAP)
++#include "utils/DMAHeapBufferObject.h"
++#endif
+ #include "utils/log.h"
+ 
+ #if defined(HAVE_GBM)
+@@ -400,6 +403,13 @@
+   // but subsequent operations like deinterlace may be less efficient
+   av_opt_set(m_pCodecContext->priv_data, "dmabuf_alloc", "cma", 0);
+ 
++#if defined(HAVE_LINUX_DMA_HEAP)
++  // libdav1d: decode straight into our buffers when they are system memory;
++  // decoding into CMA is slower than decoding elsewhere and copying
++  if (CDMAHeapBufferObject::UsesSystemHeap())
++    av_opt_set(m_pCodecContext->priv_data, "dr", "1", 0);
++#endif
++
+   if (avcodec_open2(m_pCodecContext, pCodec, nullptr) < 0)
+   {
+     CLog::Log(LOGINFO, "CDVDVideoCodecDRMPRIME::{} - unable to open codec", __FUNCTION__);
