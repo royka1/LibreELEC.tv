@@ -1,0 +1,33 @@
+From: royka1 <397414+royka1@users.noreply.github.com>
+Subject: [PATCH] RPi5: VP9 above 1080p with two frame threads per core
+
+The Raspberry Pi 5 decodes VP9 in software. With Kodi's one frame thread
+per core the four decoder threads mostly wait for each other's reference
+rows. On a YouTube 4K60 VP9 video that the Pi decodes at about 64 fps on
+its own, Kodi showed only 28-29 fps, unevenly, with the threads 58% busy;
+with eight frame threads the same video plays at 59.8 fps, 1789 of 1794
+frames for exactly one refresh, at 57% instead of 61% CPU.
+
+This does not make every 4K60 VP9 video play smoothly: heavier streams
+remain beyond the CPU. Another YouTube 4K60 VP9 video (26.7 Mbit/s)
+decodes at only 48 fps with eight threads and all four cores busy, and
+still stutters. 1440p60 VP9 plays evenly either way (18% CPU).
+
+Use two frame threads per core for VP9 above 1080p.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
+@@ -384,6 +384,11 @@
+   m_pCodecContext->time_base.num = 1;
+   m_pCodecContext->time_base.den = DVD_TIME_BASE;
+   m_pCodecContext->thread_count = CServiceBroker::GetCPUInfo()->GetCPUCount();
++  // VP9 above 1080p: with one frame thread per core the threads mostly wait for
++  // each other's reference rows (Raspberry Pi 5, YouTube 4K60: 29 fps shown,
++  // threads 58% busy); with two per core it plays 60 fps evenly at less CPU
++  if (pCodec->id == AV_CODEC_ID_VP9 && hints.width * hints.height > 1920 * 1088)
++    m_pCodecContext->thread_count *= 2;
+ 
+   if (hints.extradata)
+   {
