@@ -47,7 +47,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 +
 +    /* direct rendering into the application's buffers (get_buffer2) */
 +    AVCodecContext *avctx;
-+    int dr, dr_wanted, dr_active;
++    int dr, app_buffers, dr_active;
 +#ifdef DAV1D_HAVE_FRAME_SKIP
 +    /* adaptive mode, see libdav1d_adapt() */
 +    int adaptive, adapt_max, level;
@@ -254,7 +254,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  static void libdav1d_init_params(AVCodecContext *c, const Dav1dSequenceHeader *seq)
  {
      c->profile = seq->profile;
-@@ -222,8 +401,16 @@
+@@ -222,8 +401,17 @@
      dav1d_default_settings(&s);
      s.logger.cookie = c;
      s.logger.callback = libdav1d_log_callback;
@@ -262,17 +262,18 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 +#ifdef DAV1D_HAVE_FRAME_SKIP
 +    dav1d->last_pts = AV_NOPTS_VALUE;
 +#endif
-+    // the application supplies buffers: decode into them (direct rendering)
-+    dav1d->dr_wanted = dav1d->dr && c->get_buffer2 &&
-+                       c->get_buffer2 != avcodec_default_get_buffer2;
-+    dav1d->dr_active = dav1d->dr_wanted;
++    // the application supplies buffers: decode into them (direct rendering),
++    // or copy into them (the codec announces AV_CODEC_CAP_DR1 either way)
++    dav1d->app_buffers = c->get_buffer2 &&
++                         c->get_buffer2 != avcodec_default_get_buffer2;
++    dav1d->dr_active = dav1d->dr && dav1d->app_buffers;
      s.allocator.cookie = dav1d;
 -    s.allocator.alloc_picture_callback = libdav1d_picture_allocator;
 +    s.allocator.alloc_picture_callback = libdav1d_dr_allocator;
      s.allocator.release_picture_callback = libdav1d_picture_release;
      s.frame_size_limit = c->max_pixels;
      if (dav1d->apply_grain >= 0)
-@@ -243,6 +430,13 @@
+@@ -243,6 +431,13 @@
      av_log(c, AV_LOG_DEBUG, "Using %d threads, %d max_frame_delay\n",
             s.n_threads, s.max_frame_delay);
  
@@ -286,7 +287,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  #if FF_DAV1D_VERSION_AT_LEAST(6,8)
      if (c->skip_frame >= AVDISCARD_NONKEY)
          s.decode_frame_type = DAV1D_DECODEFRAMETYPE_KEY;
-@@ -283,6 +477,10 @@
+@@ -283,6 +478,10 @@
  
      dav1d_data_unref(&dav1d->data);
      dav1d_flush(dav1d->c);
@@ -297,7 +298,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  }
  
  static void libdav1d_data_free(const uint8_t *data, void *opaque) {
-@@ -314,6 +512,10 @@
+@@ -314,6 +513,10 @@
              av_packet_free(&pkt);
              return res;
          }
@@ -308,7 +309,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  
          if (pkt->size) {
              res = dav1d_data_wrap(data, pkt->data, pkt->size,
-@@ -389,17 +591,39 @@
+@@ -389,17 +592,39 @@
      enum Dav1dEventFlags event_flags = 0;
      int res;
  
@@ -329,7 +330,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  
 -    // This requires the custom allocator above
 -    frame->buf[0] = av_buffer_ref(p->allocator_data);
-+    if (dav1d->dr_wanted && !((Libdav1dPicBuf *)p->allocator_data)->app) {
++    if (dav1d->app_buffers && !((Libdav1dPicBuf *)p->allocator_data)->app) {
 +        /* Picture from the pool, but the codec announces direct rendering:
 +         * the application gets its own buffer, with a copy. */
 +        const uint8_t *src[4] = { p->data[0], p->data[1], p->data[2] };
@@ -350,7 +351,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
      if (!frame->buf[0]) {
          dav1d_picture_unref(p);
          return AVERROR(ENOMEM);
-@@ -411,6 +635,7 @@
+@@ -411,6 +636,7 @@
      frame->linesize[0] = p->stride[0];
      frame->linesize[1] = p->stride[1];
      frame->linesize[2] = p->stride[1];
@@ -358,7 +359,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  
      dav1d_get_event_flags(dav1d->c, &event_flags);
      if (c->pix_fmt == AV_PIX_FMT_NONE || event_flags & DAV1D_EVENT_FLAG_NEW_SEQUENCE)
-@@ -562,9 +787,12 @@
+@@ -562,9 +788,12 @@
                 sizeof(fgp->codec.aom.uv_offset));
      }
  
@@ -374,7 +375,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  
      res = 0;
  fail:
-@@ -603,6 +831,13 @@
+@@ -603,6 +832,13 @@
      { "filmgrain", "Apply Film Grain", OFFSET(apply_grain), AV_OPT_TYPE_BOOL, { .i64 = -1 }, -1, 1, VD | AV_OPT_FLAG_DEPRECATED },
      { "oppoint",  "Select an operating point of the scalable bitstream", OFFSET(operating_point), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 31, VD },
      { "alllayers", "Output all spatial layers", OFFSET(all_layers), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VD },
@@ -388,7 +389,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
      { NULL }
  };
  
-@@ -623,7 +858,7 @@
+@@ -623,7 +859,7 @@
      .close          = libdav1d_close,
      .flush          = libdav1d_flush,
      FF_CODEC_RECEIVE_FRAME_CB(libdav1d_receive_frame),
