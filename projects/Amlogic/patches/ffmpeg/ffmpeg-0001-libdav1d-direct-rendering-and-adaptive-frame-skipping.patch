@@ -309,7 +309,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  
          if (pkt->size) {
              res = dav1d_data_wrap(data, pkt->data, pkt->size,
-@@ -389,17 +592,39 @@
+@@ -389,17 +592,46 @@
      enum Dav1dEventFlags event_flags = 0;
      int res;
  
@@ -335,6 +335,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 +         * the application gets its own buffer, with a copy. */
 +        const uint8_t *src[4] = { p->data[0], p->data[1], p->data[2] };
 +        const int src_linesize[4] = { p->stride[0], p->stride[1], p->stride[1] };
++#ifdef DAV1D_HAVE_FRAME_SKIP
++        // the copy is decoding work too: adaptive mode must see it
++        const int64_t copy_us = av_gettime_relative();
++#endif
 +        c->pix_fmt = pix_fmt[p->p.layout][p->seq_hdr->hbd];
 +        frame->width = p->p.w;
 +        frame->height = p->p.h;
@@ -345,13 +349,16 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 +        }
 +        av_image_copy2(frame->data, frame->linesize, (uint8_t * const *)src, src_linesize,
 +                       c->pix_fmt, p->p.w, p->p.h);
++#ifdef DAV1D_HAVE_FRAME_SKIP
++        dav1d->busy_us += av_gettime_relative() - copy_us;
++#endif
 +    } else {
 +    // This requires the custom allocators above
 +    frame->buf[0] = av_buffer_ref(((Libdav1dPicBuf *)p->allocator_data)->buf);
      if (!frame->buf[0]) {
          dav1d_picture_unref(p);
          return AVERROR(ENOMEM);
-@@ -411,6 +636,7 @@
+@@ -411,6 +643,7 @@
      frame->linesize[0] = p->stride[0];
      frame->linesize[1] = p->stride[1];
      frame->linesize[2] = p->stride[1];
@@ -359,7 +366,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  
      dav1d_get_event_flags(dav1d->c, &event_flags);
      if (c->pix_fmt == AV_PIX_FMT_NONE || event_flags & DAV1D_EVENT_FLAG_NEW_SEQUENCE)
-@@ -562,9 +788,12 @@
+@@ -562,9 +795,12 @@
                 sizeof(fgp->codec.aom.uv_offset));
      }
  
@@ -375,7 +382,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  
      res = 0;
  fail:
-@@ -603,6 +832,13 @@
+@@ -603,6 +839,13 @@
      { "filmgrain", "Apply Film Grain", OFFSET(apply_grain), AV_OPT_TYPE_BOOL, { .i64 = -1 }, -1, 1, VD | AV_OPT_FLAG_DEPRECATED },
      { "oppoint",  "Select an operating point of the scalable bitstream", OFFSET(operating_point), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 31, VD },
      { "alllayers", "Output all spatial layers", OFFSET(all_layers), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VD },
@@ -389,7 +396,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
      { NULL }
  };
  
-@@ -623,7 +859,7 @@
+@@ -623,7 +866,7 @@
      .close          = libdav1d_close,
      .flush          = libdav1d_flush,
      FF_CODEC_RECEIVE_FRAME_CB(libdav1d_receive_frame),
