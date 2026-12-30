@@ -40,4 +40,13 @@ makeinstall_target() {
       done
     done < ${fwlist}
   done
+
+  # Decoders the pack is the only source of, as bare images for amvdec
+  if [ -f ${FW_TARGET_DIR}/meson/vdec/video_ucode.bin ]; then
+    for fwfile in gxl_xvid_multi.bin; do
+      python3 ${PKG_DIR}/scripts/ucode-extract.py \
+        ${FW_TARGET_DIR}/meson/vdec/video_ucode.bin ${fwfile} \
+        ${FW_TARGET_DIR}/meson/vdec/${fwfile}
+    done
+  fi
 }
