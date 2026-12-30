@@ -1,0 +1,336 @@
+From db03d5e2f65b276a83f267522a2b47cb2a764d90 Mon Sep 17 00:00:00 2001
+From: royka1 <397414+royka1@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 00:59:05 +0100
+Subject: [PATCH 249/251] media: meson-di: add GXBB support
+
+The vendor 3.14 and 4.9 kernels run the GXBB deinterlacer through the
+same register sequences as that of GXL and GXM. The differences are:
+
+- The vendor kernels only use 8-bit data there and do not write the bit
+  mode fields of the GEN_REG3 registers, so leave them alone.
+- The DI clock gates are initialised with 0x1 instead of 0xffff0001, and
+  the VPU_CLKB gate is one bit instead of two.
+- VPU_CLKB is only a divider of the VPU clock. The vendor U-Boot turns
+  it on at half that rate. Do the same when it is off.
+- With "reset on go field" and the urgent bits set, the pre stage writes
+  nothing and never completes. The vendor 3.14 driver turns the first off
+  from GXBB on, and the second for decoded video. Do so on GXBB.
+
+The vendor kernels never write the result of the post stage back to
+memory on GX SoCs, but that works on GXBB too.
+
+The settings were found on a Videostrong KII Pro (S905) with a test
+version of this driver: 1080i video plays there without combing.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../media/platform/amlogic/meson-di/Kconfig   |  6 +-
+ .../platform/amlogic/meson-di/meson-di-core.c | 20 ++++-
+ .../amlogic/meson-di/meson-di-hw-gx.c         | 79 +++++++++++++------
+ .../platform/amlogic/meson-di/meson-di-regs.h |  1 +
+ .../platform/amlogic/meson-di/meson-di.h      |  1 +
+ 5 files changed, 78 insertions(+), 29 deletions(-)
+
+diff --git a/drivers/media/platform/amlogic/meson-di/Kconfig b/drivers/media/platform/amlogic/meson-di/Kconfig
+index bde46fba7..9d4d52741 100644
+--- a/drivers/media/platform/amlogic/meson-di/Kconfig
++++ b/drivers/media/platform/amlogic/meson-di/Kconfig
+@@ -10,9 +10,9 @@ config VIDEO_MESON_DI
+ 	select VIDEOBUF2_DMA_CONTIG
+ 	select V4L2_MEM2MEM_DEV
+ 	help
+-	  Support for the video deinterlacer (DI) of the Amlogic GXL, GXM,
+-	  G12A, G12B, SM1 and S4 SoCs as a V4L2 memory-to-memory device. On
+-	  GXL and GXM the post stage borrows the VD1 interface of the
++	  Support for the video deinterlacer (DI) of the Amlogic GXBB, GXL,
++	  GXM, G12A, G12B, SM1 and S4 SoCs as a V4L2 memory-to-memory device.
++	  Before G12A the post stage borrows the VD1 interface of the
+ 	  display, so jobs fail while the display shows a video plane on VD1
+ 	  (meson-drm moves it to VD2 when the deinterlacer is enabled).
+ 
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-core.c b/drivers/media/platform/amlogic/meson-di/meson-di-core.c
+index 3511a6805..f4a20fbd4 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-core.c
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-core.c
+@@ -815,6 +815,18 @@ static int meson_di_probe(struct platform_device *pdev)
+ 			ret = regmap_read(di->hhi, HHI_GCLK_MPEG2, &gclk);
+ 		if (ret)
+ 			return ret;
++		if (!(clkb & HHI_VPU_CLKB_EN) &&
++		    di->data->soc == MESON_DI_GXBB) {
++			/*
++			 * On GXBB this clock is only a divider of the VPU
++			 * clock. The vendor U-Boot runs it at half of that,
++			 * mainline U-Boot does not set it up.
++			 */
++			clkb = HHI_VPU_CLKB_EN | HHI_VPU_CLKB_GXBB_DIV2;
++			ret = regmap_write(di->hhi, HHI_VPU_CLKB_CNTL, clkb);
++			if (ret)
++				return ret;
++		}
+ 		if (!(clkb & HHI_VPU_CLKB_EN))
+ 			return dev_err_probe(dev, -ENODEV,
+ 					     "VPU_CLKB is not running\n");
+@@ -906,6 +918,11 @@ static void meson_di_remove(struct platform_device *pdev)
+ 	meson_di_canvases_free(di);
+ }
+ 
++static const struct meson_di_data meson_di_gxbb_data = {
++	.soc = MESON_DI_GXBB,
++	.gx = true,
++};
++
+ static const struct meson_di_data meson_di_gxl_data = {
+ 	.soc = MESON_DI_GXL,
+ 	.gx = true,
+@@ -934,6 +951,7 @@ static const struct meson_di_data meson_di_s4_data = {
+ };
+ 
+ static const struct of_device_id meson_di_match[] = {
++	{ .compatible = "amlogic,gxbb-di", .data = &meson_di_gxbb_data },
+ 	{ .compatible = "amlogic,gxl-di", .data = &meson_di_gxl_data },
+ 	{ .compatible = "amlogic,gxm-di", .data = &meson_di_gxm_data },
+ 	{ .compatible = "amlogic,g12a-di", .data = &meson_di_g12a_data },
+@@ -956,5 +974,5 @@ static struct platform_driver meson_di_driver = {
+ module_platform_driver(meson_di_driver);
+ 
+ MODULE_AUTHOR("Christian Hewitt <christianshewitt@gmail.com>");
+-MODULE_DESCRIPTION("Amlogic GXL/GXM/G12A/G12B/SM1/S4 video deinterlacer");
++MODULE_DESCRIPTION("Amlogic GXBB/GXL/GXM/G12A/G12B/SM1/S4 video deinterlacer");
+ MODULE_LICENSE("GPL");
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-hw-gx.c b/drivers/media/platform/amlogic/meson-di/meson-di-hw-gx.c
+index f521b0a73..8583a0cef 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-hw-gx.c
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-hw-gx.c
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /*
+- * Amlogic GXL/GXM video deinterlacer backend
++ * Amlogic GXBB/GXL/GXM video deinterlacer backend
+  *
+  * The pre-G12A deinterlacer has the same pre stage as G12A (input, memory
+  * and chan2 read interfaces, NR/motion/field-count writes) but its post
+@@ -17,8 +17,10 @@
+  * Register sequences follow the vendor 3.14 and 4.9 GX code paths
+  * (enable_di_pre_aml, enable_di_post_2, set_di_if0_mif in post write
+  * mode) and were brought up on an S912 (GXM) with a test module first.
+- * GXL shares the vendor code path (the vendor driver tells the two apart
+- * only for AFBC input, which is not used here) but is untested; GXBB too.
++ * GXL shares the vendor code path: the vendor driver tells the two apart
++ * only for AFBC input, which is not used here. GXBB takes that path too, but
++ * the vendor drivers only use 8-bit data there and leave the bit mode fields
++ * of the GEN_REG3 registers alone. Its clock gates are set up differently.
+  */
+ 
+ #include <linux/soc/amlogic/meson-canvas.h>
+@@ -32,6 +34,7 @@
+ #define GX_ARB			0xf0f
+ #define GX_CLKG_ACTIVE		0xfef60001
+ #define GX_CLKG_INIT		0xffff0001
++#define GXBB_CLKG_INIT		0x00000001
+ #define GX_WR_BURST		2
+ #define GX_WR_LIMIT		3
+ 
+@@ -135,6 +138,19 @@ static void gx_bits(struct meson_di *di, u32 reg, u32 mask, u32 val)
+ 	di_update(di, reg, mask, val);
+ }
+ 
++/* Select 8-bit data; the vendor drivers do not write this on GXBB */
++static void gx_rd_8bit(struct meson_di *di, const struct gx_rd_mif *m)
++{
++	if (di->data->soc != MESON_DI_GXBB)
++		gx_bits(di, m->gen3, GENMASK(9, 8), 0);
++}
++
++/* Leave VD1_IF0_GEN_REG3, the last one, alone on GXBB */
++static unsigned int gx_num_vd1_regs(struct meson_di *di)
++{
++	return ARRAY_SIZE(gx_vd1_regs) - (di->data->soc == MESON_DI_GXBB);
++}
++
+ static int gx_canvas(struct meson_di *di, enum meson_di_canvas idx,
+ 		     dma_addr_t addr, unsigned int stride, unsigned int height)
+ {
+@@ -144,18 +160,28 @@ static int gx_canvas(struct meson_di *di, enum meson_di_canvas idx,
+ 				   MESON_CANVAS_ENDIAN_SWAP64);
+ }
+ 
++/*
++ * On GXBB the pre stage never completes with "reset on go field" and the
++ * urgent bits set. The vendor 3.14 driver sets neither there.
++ */
++static u32 gx_pre_urgent(struct meson_di *di)
++{
++	return di->data->soc == MESON_DI_GXBB ? 0 : GX_URGENT;
++}
++
+ /* One field of an NV12 frame, converted to 4:2:2 (vendor set_di_inp_mif) */
+ static void gx_rd_nv12_field(struct meson_di *di, const struct gx_rd_mif *m,
+ 			     u32 canvas, unsigned int w, unsigned int h,
+ 			     bool bottom)
+ {
+ 	unsigned int f = bottom ? 1 : 0;
++	/* reset on go field, chroma and luma urgent */
++	u32 gen = gx_pre_urgent(di) ? BIT(29) | BIT(28) | BIT(27) : 0;
+ 
+-	di_write(di, m->gen, BIT(29) | GX_URGENT << 28 | GX_URGENT << 27 |
+-		 BIT(25) | GX_PRE_HOLD_LINES << 19 | BIT(18) | BIT(12) |
+-		 BIT(10) | 3 << 8 | BIT(6) | BIT(1));
++	di_write(di, m->gen, gen | BIT(25) | GX_PRE_HOLD_LINES << 19 |
++		 BIT(18) | BIT(12) | BIT(10) | 3 << 8 | BIT(6) | BIT(1));
+ 	gx_bits(di, m->gen2, BIT(0), BIT(0));
+-	gx_bits(di, m->gen3, GENMASK(9, 8), 0);
++	gx_rd_8bit(di, m);
+ 	di_write(di, m->canvas, canvas);
+ 	di_write(di, m->luma_x, (w - 1) << 16);
+ 	di_write(di, m->luma_y, (h - 2 + f) << 16 | f);
+@@ -175,12 +201,12 @@ static void gx_rd_nv12_field(struct meson_di *di, const struct gx_rd_mif *m,
+ /* A 4:2:2 packed field written earlier by NRWR (vendor set_di_if1_mif) */
+ static void gx_rd_422(struct meson_di *di, const struct gx_rd_mif *m,
+ 		      u32 canvas, unsigned int w, unsigned int fh,
+-		      unsigned int hold)
++		      unsigned int hold, u32 urgent)
+ {
+-	di_write(di, m->gen, GX_URGENT << 28 | GX_URGENT << 27 | BIT(25) |
++	di_write(di, m->gen, urgent << 28 | urgent << 27 | BIT(25) |
+ 		 hold << 19 | BIT(18) | BIT(14) | BIT(12) | BIT(10) | 3 << 8);
+ 	gx_bits(di, m->gen2, BIT(0), 0);
+-	gx_bits(di, m->gen3, GENMASK(9, 8), 0);
++	gx_rd_8bit(di, m);
+ 	di_write(di, m->canvas, canvas << 16 | canvas << 8 | canvas);
+ 	di_write(di, m->luma_x, (w - 1) << 16);
+ 	di_write(di, m->luma_y, (fh - 1) << 16);
+@@ -197,12 +223,14 @@ static void gx_rd_422(struct meson_di *di, const struct gx_rd_mif *m,
+ 
+ void meson_di_gx_init(struct meson_di *di)
+ {
+-	u32 v;
++	bool gxbb = di->data->soc == MESON_DI_GXBB;
++	u32 v = gxbb ? BIT(16) : GENMASK(17, 16);
+ 
+-	/* VPU_CLKB gate (vendor GXL table: bits 16-17), DI clock gating */
+-	gx_bits(di, VPU_CLK_GATE, GENMASK(17, 16), GENMASK(17, 16));
++	/* VPU_CLKB gate (vendor tables: GXBB bit 16, GXL bits 16-17) */
++	gx_bits(di, VPU_CLK_GATE, v, v);
++	/* DI clock gating */
+ 	di->gx_clkg = di_read(di, DI_GX_CLKG_CTRL);
+-	di_write(di, DI_GX_CLKG_CTRL, GX_CLKG_INIT);
++	di_write(di, DI_GX_CLKG_CTRL, gxbb ? GXBB_CLKG_INIT : GX_CLKG_INIT);
+ 
+ 	regmap_read(di->hhi, HHI_VPU_MEM_PD_REG0, &v);
+ 	di->gx_mem_pd = v & (HHI_VPU_MEM_PD_DI_PRE | HHI_VPU_MEM_PD_DI_POST);
+@@ -248,7 +276,7 @@ int meson_di_gx_claim(struct meson_di *di)
+ 	if (di_read(di, VPP_MISC) & VPP_MISC_VD1_PREBLEND)
+ 		return -EBUSY;
+ 
+-	for (i = 0; i < ARRAY_SIZE(gx_vd1_regs); i++)
++	for (i = 0; i < gx_num_vd1_regs(di); i++)
+ 		di->gx_vd1_save[i] = di_read(di, gx_vd1_regs[i]);
+ 
+ 	/*
+@@ -286,7 +314,7 @@ int meson_di_gx_release(struct meson_di *di)
+ 		return -EBUSY;
+ 	}
+ 
+-	for (i = 0; i < ARRAY_SIZE(gx_vd1_regs); i++)
++	for (i = 0; i < gx_num_vd1_regs(di); i++)
+ 		di_write(di, gx_vd1_regs[i], di->gx_vd1_save[i]);
+ 
+ 	return 0;
+@@ -318,22 +346,22 @@ static int gx_pre_canvases(struct meson_di *di, struct meson_di_ctx *ctx,
+ 
+ static void gx_pre_ma(struct meson_di *di, unsigned int w, unsigned int fh)
+ {
+-	u32 x = w - 1, y = fh - 1;
++	u32 x = w - 1, y = fh - 1, urgent = gx_pre_urgent(di);
+ 
+ 	di_write(di, DI_GX_MTNWR_X, x);
+ 	di_write(di, DI_GX_MTNWR_Y, y);
+ 	di_write(di, DI_GX_MTNWR_CTRL, di->cvs[MESON_DI_CVS_MTNWR] |
+-		 GX_URGENT << 8);
++		 urgent << 8);
+ 	di_write(di, DI_GX_CONTWR_X, x);
+ 	di_write(di, DI_GX_CONTWR_Y, y);
+ 	di_write(di, DI_GX_CONTWR_CTRL, di->cvs[MESON_DI_CVS_CONTWR] |
+-		 GX_URGENT << 8);
++		 urgent << 8);
+ 	di_write(di, DI_GX_CONTPRD_X, x);
+ 	di_write(di, DI_GX_CONTPRD_Y, y);
+ 	di_write(di, DI_GX_CONTP2RD_X, x);
+ 	di_write(di, DI_GX_CONTP2RD_Y, y);
+ 	di_write(di, DI_GX_CONTRD_CTRL,
+-		 di->cvs[MESON_DI_CVS_CONTPRD] << 8 | GX_URGENT << 16 |
++		 di->cvs[MESON_DI_CVS_CONTPRD] << 8 | urgent << 16 |
+ 		 di->cvs[MESON_DI_CVS_CONTP2RD]);
+ 	di_write(di, DI_MTN_CTRL1, 2);
+ }
+@@ -348,6 +376,7 @@ int meson_di_gx_pre(struct meson_di *di, struct meson_di_ctx *ctx,
+ 	u32 inp = di->cvs[MESON_DI_CVS_INP_UV] << 16 |
+ 		  di->cvs[MESON_DI_CVS_INP_UV] << 8 |
+ 		  di->cvs[MESON_DI_CVS_INP_Y];
++	u32 urgent = gx_pre_urgent(di);
+ 	bool bottom = p->wr->bottom;
+ 	unsigned long flags;
+ 	u32 ctrl, mtn1;
+@@ -360,9 +389,9 @@ int meson_di_gx_pre(struct meson_di *di, struct meson_di_ctx *ctx,
+ 	gx_rd_nv12_field(di, &gx_inp, inp, w, h, bottom);
+ 	if (ma) {
+ 		gx_rd_422(di, &gx_mem, di->cvs[MESON_DI_CVS_MEM], w, fh,
+-			  GX_PRE_HOLD_LINES);
++			  GX_PRE_HOLD_LINES, urgent);
+ 		gx_rd_422(di, &gx_chan2, di->cvs[MESON_DI_CVS_CHAN2], w, fh,
+-			  GX_PRE_HOLD_LINES);
++			  GX_PRE_HOLD_LINES, urgent);
+ 		gx_pre_ma(di, w, fh);
+ 	} else {
+ 		/* the pre does not start without its memory channel */
+@@ -372,7 +401,7 @@ int meson_di_gx_pre(struct meson_di *di, struct meson_di_ctx *ctx,
+ 	di_write(di, DI_NRWR_X, w - 1);
+ 	di_write(di, DI_NRWR_Y, GX_WR_LIMIT << 30 | (fh - 1));
+ 	di_write(di, DI_NRWR_CTRL, di->cvs[MESON_DI_CVS_NRWR] |
+-		 GX_URGENT << 16 | GX_WR_BURST << 26 | BIT(30));
++		 urgent << 16 | GX_WR_BURST << 26 | BIT(30));
+ 
+ 	ctrl = GX_PRE_NR_EN | GX_PRE_PD32_CHK | GX_PRE_PD22_MID |
+ 	       GX_PRE_HIST_CHAN2 | GX_PRE_HOLD_LINES << 16 |
+@@ -468,11 +497,11 @@ int meson_di_gx_post(struct meson_di *di, struct meson_di_ctx *ctx,
+ 		 GX_POST_RESET);
+ 
+ 	gx_rd_422(di, &gx_vd1, di->cvs[MESON_DI_CVS_IF0], w, fh,
+-		  GX_POST_HOLD_LINES);
++		  GX_POST_HOLD_LINES, GX_URGENT);
+ 	gx_bits(di, VD1_IF0_GEN_REG, BIT(0), BIT(0));
+ 	if (normal) {
+ 		gx_rd_422(di, &gx_if1, di->cvs[MESON_DI_CVS_IF1], w, fh,
+-			  GX_POST_HOLD_LINES);
++			  GX_POST_HOLD_LINES, GX_URGENT);
+ 		gx_bits(di, DI_IF1_GEN_REG, BIT(0), BIT(0));
+ 		di_write(di, DI_GX_MTNRD_CTRL,
+ 			 di->cvs[MESON_DI_CVS_MTNRD] << 8 | GX_URGENT << 16);
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-regs.h b/drivers/media/platform/amlogic/meson-di/meson-di-regs.h
+index 3f1d5d04d..2e59b440f 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-regs.h
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-regs.h
+@@ -287,6 +287,7 @@
+ /* HHI */
+ #define HHI_VPU_CLKB_CNTL		(0x83 << 2)
+ #define HHI_VPU_CLKB_EN			BIT(8)
++#define HHI_VPU_CLKB_GXBB_DIV2		BIT(0)
+ #define HHI_GCLK_MPEG2			(0x52 << 2)
+ #define HHI_GCLK_MPEG2_VPU_INTR		BIT(25)
+ #define HHI_VPU_MEM_PD_DI_PRE		GENMASK(27, 26)
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di.h b/drivers/media/platform/amlogic/meson-di/meson-di.h
+index df0971608..6969bd301 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di.h
++++ b/drivers/media/platform/amlogic/meson-di/meson-di.h
+@@ -28,6 +28,7 @@
+ #define MESON_DI_GX_VD1_REGS	32
+ 
+ enum meson_di_soc {
++	MESON_DI_GXBB,
+ 	MESON_DI_GXL,
+ 	MESON_DI_GXM,
+ 	MESON_DI_G12A,
+-- 
+2.56.1
+
