@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roy Kaandorp <roykaandorp@gmail.com>
+Date: Thu, 31 Dec 2026 14:00:00 +0100
+Subject: [PATCH] avfilter/deinterlace_v4l2m2m: more output buffers
+
+The filter had 6 output buffers, and Kodi can keep all of them: it queues
+up to 6 pictures until their time comes. The filter then waits for a free
+buffer, and fails after 500 ms. That happened when pictures were missing
+in a damaged broadcast: the pictures after the gap are more than 500 ms
+ahead.
+
+Use 10 buffers.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+--- a/libavfilter/vf_deinterlace_v4l2m2m.c
++++ b/libavfilter/vf_deinterlace_v4l2m2m.c
+@@ -1071,7 +1071,8 @@
+     ctx->output.ctx = ctx;
+     ctx->output.num_buffers = 6;
+     ctx->capture.ctx = ctx;
+-    ctx->capture.num_buffers = 6;
++    /* more than a player keeps: Kodi has up to 6 in its queue and some around it */
++    ctx->capture.num_buffers = 10;
+     ctx->done = 0;
+     ctx->field_order = V4L2_FIELD_ANY;
+     ctx->fields = priv->fields;

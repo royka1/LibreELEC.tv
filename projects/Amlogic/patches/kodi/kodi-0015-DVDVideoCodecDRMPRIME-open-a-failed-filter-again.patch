@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roy Kaandorp <roykaandorp@gmail.com>
+Date: Thu, 31 Dec 2026 14:00:00 +0100
+Subject: [PATCH] DVDVideoCodecDRMPRIME: open a failed filter again
+
+A filter graph that returned an error returns it for every following
+call. GetPicture() asks the filter for a picture before it receives the
+next frame from the decoder, so the video stood still from then on, until
+a seek.
+
+Close the filter after an error. The next frame opens a new one.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
+@@ -1089,6 +1089,9 @@
+     av_strerror(ret, err, AV_ERROR_MAX_STRING_SIZE);
+     CLog::Log(LOGERROR, "CDVDVideoCodecDRMPRIME::{} - buffersrc add frame failed: {} ({})",
+               __FUNCTION__, err, ret);
++    // a filter that failed returns this error forever, open a new one for the next frame
++    m_filters.clear();
++    FilterClose();
+     return VC_ERROR;
+   }
+ 
+@@ -1112,6 +1115,9 @@
+     av_strerror(ret, err, AV_ERROR_MAX_STRING_SIZE);
+     CLog::Log(LOGERROR, "CDVDVideoCodecDRMPRIME::{} - buffersink get frame failed: {} ({})",
+               __FUNCTION__, err, ret);
++    // a filter that failed returns this error forever, open a new one for the next frame
++    m_filters.clear();
++    FilterClose();
+     return VC_ERROR;
+   }
+ 
