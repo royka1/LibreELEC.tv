@@ -1,0 +1,80 @@
+From 3f56348650a30f281256ed0541250bf45d32c904 Mon Sep 17 00:00:00 2001
+From: Roy Kaandorp <roykaandorp@gmail.com>
+Date: Thu, 31 Dec 2026 14:03:06 +0100
+Subject: [PATCH] media: amlogic: amvdec: don't wait for an IRAP picture in
+ HEVC
+
+The driver skipped pictures until the first IRAP picture. That dates from
+the stateful decoder. With requests user space selects the pictures to
+decode, and a skipped picture never completed its request: the watchdog
+then aborted the session.
+
+Some broadcasts have no IRAP pictures, only I pictures at a recovery
+point, and could not be decoded at all.
+
+Decode what is requested. A picture with a missing reference still fails.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../platform/amlogic/amvdec/codec_hevc.c      | 24 -------------------
+ 1 file changed, 24 deletions(-)
+
+diff --git a/drivers/media/platform/amlogic/amvdec/codec_hevc.c b/drivers/media/platform/amlogic/amvdec/codec_hevc.c
+index aa9ed48d3..ae7d4c860 100644
+--- a/drivers/media/platform/amlogic/amvdec/codec_hevc.c
++++ b/drivers/media/platform/amlogic/amvdec/codec_hevc.c
+@@ -260,7 +260,6 @@ struct codec_hevc {
+ 	 * everything before it is skipped (a session fed from mid-GOP
+ 	 * has no valid references at all).
+ 	 */
+-	u32 seen_irap;
+ 
+ 	/* Arm the watchdog when firmware owes an interrupt; disarm it at IRQ entry. */
+ 	struct amvdec_session *sess;
+@@ -346,14 +345,6 @@ static void codec_hevc_stall_arm(struct codec_hevc *hevc);
+ static int codec_hevc_verify_or_fail(struct amvdec_session *sess,
+ 				     const char *prefix);
+ 
+-/* Enable or disable skipping slices before the first IRAP. */
+-static void codec_hevc_set_resync(struct amvdec_session *sess, bool on)
+-{
+-	struct codec_hevc *hevc = sess->priv;
+-
+-	hevc->seen_irap = !on;
+-}
+-
+ static void codec_hevc_update_ldc_flag(struct codec_hevc *hevc)
+ {
+ 	struct hevc_frame *frame = hevc->cur_frame;
+@@ -713,8 +704,6 @@ static void codec_hevc_flush_output(struct amvdec_session *sess)
+ 		kfree(tmp);
+ 	}
+ 
+-	/* Require a new IRAP after discarding all frame metadata. */
+-	codec_hevc_set_resync(sess, true);
+ 	hevc->curr_poc = INVALID_POC;
+ }
+ 
+@@ -1850,19 +1839,6 @@ static int codec_hevc_process_segment(struct amvdec_session *sess)
+ 	u32 slice_segment_address = param->p.slice_segment_address;
+ 	u32 nal_type = param->p.nal_unit_type;
+ 
+-	/* Skip slices until an IRAP establishes the session reference state. */
+-	if (!hevc->seen_irap) {
+-		if (nal_type >= NAL_UNIT_CODED_SLICE_BLA &&
+-		    nal_type <= NAL_UNIT_CODED_SLICE_CRA) {
+-			codec_hevc_set_resync(sess, false);
+-		} else {
+-			dev_dbg(core->dev,
+-				"skipping pre-IRAP slice (nal %u)\n",
+-				nal_type);
+-			return codec_hevc_skip_slice(sess);
+-		}
+-	}
+-
+ 	/* First slice: new frame */
+ 	if (slice_segment_address == 0) {
+ 		hevc->cur_frame = codec_hevc_prepare_new_frame(sess);
+-- 
+2.56.1
+
