@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roy Kaandorp <roykaandorp@gmail.com>
+Date: Thu, 31 Dec 2026 16:00:00 +0100
+Subject: [PATCH] avcodec/v4l2_request: fix use after free after a size change
+
+A frame waits for its picture in post_process(), when the decoder returns
+it, and used the context of the hwaccel for that. When the stream changes
+its size, the hwaccel is closed and its context freed while the decoder
+still has frames from before the change to return.
+
+That often went well, because the context of the new hwaccel got the same
+address. Otherwise it crashed, as seen in Kodi.
+
+Give the frames a reference to a small object that outlives the context,
+and tell in it that the context is gone. All pictures are complete then,
+only their error flags are needed.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+--- a/libavcodec/v4l2_request.c
++++ b/libavcodec/v4l2_request.c
+@@ -26,6 +26,7 @@
+ 
+ #include "libavutil/hwcontext_v4l2request_internal.h"
+ #include "libavutil/mem.h"
++#include "libavutil/refstruct.h"
+ #include "decode.h"
+ #include "internal.h"
+ #include "v4l2_request.h"
+@@ -526,12 +527,19 @@
+ {
+     uint32_t index = v4l2_request_frameindex(frame);
+     FrameDecodeData *fdd = frame->private_ref;
+-    V4L2RequestContext *ctx = fdd->hwaccel_priv;
++    AVHWFramesContext *hwfc = (AVHWFramesContext *)frame->hw_frames_ctx->data;
++    AVV4L2RequestFramesContext *fctx = hwfc->hwctx;
++    V4L2RequestSync *sync = fdd->hwaccel_priv;
+     bool decode_error;
+-    int ret;
++    int ret = 0;
+ 
+     // Wait on CAPTURE buffer before returning the frame to application
+-    ret = v4l2_request_wait_on_capture(ctx, index, &decode_error);
++    ff_mutex_lock(&sync->mutex);
++    if (sync->ctx)
++        ret = v4l2_request_wait_on_capture(sync->ctx, index, &decode_error);
++    else
++        decode_error = !!(sync->capture_error & (UINT64_C(1) << index));
++    ff_mutex_unlock(&sync->mutex);
+     if (ret < 0)
+         return ret;
+     if (decode_error) {
+@@ -540,11 +548,23 @@
+     }
+ 
+     // Export lines above the picture in the buffer as top cropping
+-    frame->crop_top += ctx->fctxi->capture.top;
+-    frame->height += ctx->fctxi->capture.top;
++    frame->crop_top += fctx->internal->capture.top;
++    frame->height += fctx->internal->capture.top;
+     return 0;
+ }
+ 
++static void v4l2_request_sync_free(AVRefStructOpaque unused, void *obj)
++{
++    V4L2RequestSync *sync = obj;
++
++    ff_mutex_destroy(&sync->mutex);
++}
++
++static void v4l2_request_sync_unref(void *priv)
++{
++    av_refstruct_unref(&priv);
++}
++
+ #define V4L2_REQUEST_MAX_RESTARTS 3
+ 
+ /*
+@@ -672,7 +692,10 @@
+         return ret;
+ 
+     // Wait on CAPTURE buffer in post_process() before returning to application
+-    fdd->hwaccel_priv = ctx;
++    if (!fdd->hwaccel_priv) {
++        fdd->hwaccel_priv = av_refstruct_ref(ctx->sync);
++        fdd->hwaccel_priv_free = v4l2_request_sync_unref;
++    }
+     fdd->post_process = v4l2_request_post_process;
+ 
+     // CAPTURE buffer used for current frame
+@@ -819,6 +842,14 @@
+         // Flush and wait on all pending requests
+         ff_v4l2_request_flush(avctx);
+ 
++        // Pending frames can't use the context any longer
++        if (ctx->sync) {
++            ff_mutex_lock(&ctx->sync->mutex);
++            ctx->sync->capture_error = ctx->capture_error | ctx->queued_capture;
++            ctx->sync->ctx = NULL;
++            ff_mutex_unlock(&ctx->sync->mutex);
++        }
++
+         // Stop streaming on OUTPUT queue
+         type = ctx->fctxi->output.format.type;
+         if (ioctl(ctx->fctxi->video_fd, VIDIOC_STREAMOFF, &type) < 0)
+@@ -838,6 +869,7 @@
+         ctx->fctxi = NULL;
+     }
+ 
++    av_refstruct_unref(&ctx->sync);
+     av_buffer_unref(&ctx->frames_ref);
+     ff_mutex_destroy(&ctx->mutex);
+ 
+@@ -864,6 +896,15 @@
+         ctx->output[i].request_fd = -1;
+     }
+ 
++    ctx->sync = av_refstruct_alloc_ext(sizeof(*ctx->sync), 0, NULL,
++                                       v4l2_request_sync_free);
++    if (!ctx->sync) {
++        ret = AVERROR(ENOMEM);
++        goto fail;
++    }
++    ff_mutex_init(&ctx->sync->mutex, NULL);
++    ctx->sync->ctx = ctx;
++
+     // Create frames context and allocate initial CAPTURE buffers
+     ret = ff_decode_get_hw_frames_ctx(avctx, AV_HWDEVICE_TYPE_V4L2REQUEST);
+     if (ret < 0)
+--- a/libavcodec/v4l2_request.h
++++ b/libavcodec/v4l2_request.h
+@@ -40,6 +40,19 @@
+     struct timeval timestamp;
+ } V4L2RequestOutputBuffer;
+ 
++/**
++ * What a frame needs to wait for its picture. It can outlive the context:
++ * when the stream changes its size, the decoder still has frames to return
++ * from before that, and they are returned after the context is gone.
++ */
++typedef struct V4L2RequestSync {
++    AVMutex mutex;
++    // NULL after ff_v4l2_request_uninit(), all pictures are complete then
++    struct V4L2RequestContext *ctx;
++    // capture_error of the context, valid when ctx is NULL
++    uint64_t capture_error;
++} V4L2RequestSync;
++
+ typedef struct V4L2RequestContext {
+     const AVClass *av_class;
+     AVBufferRef *frames_ref;
+@@ -51,6 +64,7 @@
+     uint32_t queued_request;
+     uint64_t queued_capture;
+     uint64_t capture_error;
++    V4L2RequestSync *sync; ///< RefStruct reference, frames have one too
+     struct v4l2_ext_control *init_controls;
+     int nb_init_controls;
+     // The driver failed its queues: restart streaming before the next picture
