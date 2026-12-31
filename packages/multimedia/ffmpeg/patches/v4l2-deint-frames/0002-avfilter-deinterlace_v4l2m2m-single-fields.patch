@@ -1,0 +1,205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roy Kaandorp <roykaandorp@gmail.com>
+Date: Thu, 31 Dec 2026 12:00:00 +0100
+Subject: [PATCH] avfilter/deinterlace_v4l2m2m: add a mode for single fields
+
+HEVC codes interlaced video as pictures of one field each, and the HEVC
+decoder returns every field as a frame of half the height. The filter took
+such a frame for a complete interlaced frame.
+
+Add the option "fields". Each input frame then goes to the driver as a
+V4L2_FIELD_TOP or V4L2_FIELD_BOTTOM buffer of a V4L2_FIELD_ALTERNATE
+format, and gives one picture of twice the height at an unchanged frame
+rate. A driver without support for single fields does not accept the
+format, and the filter fails to configure.
+
+In this mode, also fail to configure when the driver can't handle the
+height, instead of later at the first frame.
+
+The decoder marks a top field with AV_FRAME_FLAG_TOP_FIELD_FIRST.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+--- a/libavfilter/vf_deinterlace_v4l2m2m.c
++++ b/libavfilter/vf_deinterlace_v4l2m2m.c
+@@ -101,6 +101,8 @@
+     AVFrame *cur_in_frame;
+     AVFrame *prev_in_frame;
+     unsigned int field_order;
++    /* every input frame is one field, and gives one picture of twice the height */
++    int fields;
+ 
+     V4L2Queue output;
+     V4L2Queue capture;
+@@ -110,6 +112,7 @@
+     const AVClass *class;
+ 
+     DeintV4L2M2MContextShared *shared;
++    int fields;
+ } DeintV4L2M2MContext;
+ 
+ static inline uint32_t v4l2_pix_fmt_from_drm_format(uint64_t drm_format)
+@@ -216,28 +219,32 @@
+ {
+     struct v4l2_format *fmt        = &queue->format;
+     DeintV4L2M2MContextShared *ctx = queue->ctx;
+-    int ret, field;
++    int ret, field, height = ctx->height;
+     uint32_t v4l2_pix_fmt = v4l2_pix_fmt_from_drm_format(drm_format);
+ 
+     ret = ioctl(ctx->fd, VIDIOC_G_FMT, fmt);
+     if (ret)
+         av_log(NULL, AV_LOG_ERROR, "VIDIOC_G_FMT failed: %d\n", ret);
+ 
+-    if (V4L2_TYPE_IS_OUTPUT(fmt->type))
+-        field = V4L2_FIELD_INTERLACED_TB;
+-    else
++    if (!V4L2_TYPE_IS_OUTPUT(fmt->type)) {
+         field = V4L2_FIELD_NONE;
++    } else if (ctx->fields) {
++        field = V4L2_FIELD_ALTERNATE;
++        height /= 2;
++    } else {
++        field = V4L2_FIELD_INTERLACED_TB;
++    }
+ 
+     if (V4L2_TYPE_IS_MULTIPLANAR(fmt->type)) {
+         fmt->fmt.pix_mp.pixelformat = v4l2_pix_fmt;
+         fmt->fmt.pix_mp.field = field;
+         fmt->fmt.pix_mp.width = ctx->width;
+-        fmt->fmt.pix_mp.height = ctx->height;
++        fmt->fmt.pix_mp.height = height;
+     } else {
+         fmt->fmt.pix.pixelformat = v4l2_pix_fmt;
+         fmt->fmt.pix.field = field;
+         fmt->fmt.pix.width = ctx->width;
+-        fmt->fmt.pix.height = ctx->height;
++        fmt->fmt.pix.height = height;
+     }
+ 
+     ret = ioctl(ctx->fd, VIDIOC_TRY_FMT, fmt);
+@@ -246,14 +253,16 @@
+ 
+     if (V4L2_TYPE_IS_MULTIPLANAR(fmt->type)) {
+         if (fmt->fmt.pix_mp.pixelformat != v4l2_pix_fmt ||
+-            fmt->fmt.pix_mp.field != field) {
++            fmt->fmt.pix_mp.field != field ||
++            (ctx->fields && fmt->fmt.pix_mp.height < height)) {
+             av_log(NULL, AV_LOG_DEBUG, "format not supported for type %d\n", fmt->type);
+ 
+             return AVERROR(EINVAL);
+         }
+     } else {
+         if (fmt->fmt.pix.pixelformat != v4l2_pix_fmt ||
+-            fmt->fmt.pix.field != field) {
++            fmt->fmt.pix.field != field ||
++            (ctx->fields && fmt->fmt.pix.height < height)) {
+             av_log(NULL, AV_LOG_DEBUG, "format not supported for type %d\n", fmt->type);
+ 
+             return AVERROR(EINVAL);
+@@ -655,6 +664,10 @@
+         buf->buffer.bytesused = buf->plane_info[0].length;
+     }
+ 
++    if (V4L2_TYPE_IS_OUTPUT(queue->format.type) && queue->ctx->fields)
++        buf->buffer.field = frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST ?
++                            V4L2_FIELD_TOP : V4L2_FIELD_BOTTOM;
++
+     return deint_v4l2m2m_enqueue_buffer(buf);
+ }
+ 
+@@ -805,6 +818,15 @@
+ 
+     output_frame_1->flags &= ~AV_FRAME_FLAG_INTERLACED;
+ 
++    if (ctx->fields) {
++        /* the driver needs the next field, so this picture is the last field */
++        output_frame_1->pts = ctx->prev_in_frame ? ctx->prev_in_frame->pts :
++                                                   AV_NOPTS_VALUE;
++        output_frame_1->time_base = outlink->time_base;
++
++        return ff_filter_frame(outlink, output_frame_1);
++    }
++
+     output_frame_2 = av_frame_alloc();
+     if (!output_frame_2) {
+         err = AVERROR(ENOMEM);
+@@ -873,10 +895,18 @@
+     ctx->height = avctx->inputs[0]->h;
+     ctx->width = avctx->inputs[0]->w;
+ 
+-    fl_outlink->frame_rate = av_mul_q(fl_inlink->frame_rate,
+-                                      (AVRational){ 2, 1 });
+-    outlink->time_base  = av_mul_q(inlink->time_base,
+-                                   (AVRational){ 1, 2 });
++    if (ctx->fields) {
++        ctx->height *= 2;
++        outlink->w = ctx->width;
++        outlink->h = ctx->height;
++        fl_outlink->frame_rate = fl_inlink->frame_rate;
++        outlink->time_base = inlink->time_base;
++    } else {
++        fl_outlink->frame_rate = av_mul_q(fl_inlink->frame_rate,
++                                          (AVRational){ 2, 1 });
++        outlink->time_base  = av_mul_q(inlink->time_base,
++                                       (AVRational){ 1, 2 });
++    }
+ 
+     ret = deint_v4l2m2m_find_device(ctx);
+     if (ret)
+@@ -961,22 +991,29 @@
+ 
+     if (ctx->field_order == V4L2_FIELD_ANY) {
+         AVDRMFrameDescriptor *drm_desc = (AVDRMFrameDescriptor *)in->data[0];
++        int in_height;
++
+         ctx->in_objects = drm_desc->nb_objects;
+         ctx->orig_width = drm_desc->layers[0].planes[0].pitch;
+-        if (ctx->in_objects == 2)
++        if (ctx->in_objects == 2) {
+             ctx->orig_height = FFALIGN(ctx->height, 4);
+-        else
+-            ctx->orig_height = drm_desc->layers[0].planes[1].offset / ctx->orig_width;
++            in_height = ctx->fields ? ctx->orig_height / 2 : ctx->orig_height;
++        } else {
++            in_height = drm_desc->layers[0].planes[1].offset / ctx->orig_width;
++            ctx->orig_height = ctx->fields ? in_height * 2 : in_height;
++        }
+         ctx->drm_in_format = drm_desc->layers->format;
+         ctx->drm_out_format = drm_desc->layers->format;
+ 
+-	if (!!(in->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST))
++        if (ctx->fields)
++            ctx->field_order = V4L2_FIELD_ALTERNATE;
++        else if (!!(in->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST))
+             ctx->field_order = V4L2_FIELD_INTERLACED_TB;
+         else
+             ctx->field_order = V4L2_FIELD_INTERLACED_BT;
+ 
+         ret = deint_v4l2m2m_set_format(output, ctx->field_order,
+-                                       ctx->width, ctx->orig_height,
++                                       ctx->width, in_height,
+                                        ctx->orig_width,
+                                        ctx->drm_in_format);
+         if (ret)
+@@ -1039,6 +1076,7 @@
+     ctx->capture.num_buffers = 6;
+     ctx->done = 0;
+     ctx->field_order = V4L2_FIELD_ANY;
++    ctx->fields = priv->fields;
+     ctx->cur_in_frame = NULL;
+     ctx->prev_in_frame = NULL;
+     ctx->drm_in_format = DRM_FORMAT_NV12;
+@@ -1057,7 +1095,12 @@
+     deint_v4l2m2m_destroy_context(ctx);
+ }
+ 
++#define OFFSET(x) offsetof(DeintV4L2M2MContext, x)
++#define FLAGS (AV_OPT_FLAG_FILTERING_PARAM | AV_OPT_FLAG_VIDEO_PARAM)
++
+ static const AVOption deinterlace_v4l2m2m_options[] = {
++    { "fields", "input frames are single fields, as decoded from interlaced HEVC",
++      OFFSET(fields), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, FLAGS },
+     { NULL },
+ };
+ 

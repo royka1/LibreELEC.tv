@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roy Kaandorp <roykaandorp@gmail.com>
+Date: Thu, 31 Dec 2026 12:00:00 +0100
+Subject: [PATCH] avcodec/v4l2_request_hevc: use 8-bit buffers for fields
+
+With 10-bit HEVC the Amlogic decoder offers a compressed 10-bit format and
+NV12, where the hardware rounds to 8 bits. The compressed format is the
+better choice for the display, but the deinterlacer can't read it. Fields
+always need the deinterlacer, so ask for an 8-bit format when the stream
+consists of fields (field_seq_flag).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+--- a/libavcodec/v4l2_request_hevc.c
++++ b/libavcodec/v4l2_request_hevc.c
+@@ -817,6 +817,14 @@
+     const HEVCSPS *sps = h && h->pps ? h->pps->sps : NULL;
+     uint8_t bit_depth = sps ? sps->bit_depth : 0;
+ 
++    /*
++     * Fields need a deinterlacer, and that can only read plain 8-bit buffers:
++     * ask for these instead of the compressed 10-bit format where the driver
++     * has both. A driver without an 8-bit format still gives its own.
++     */
++    if (sps && sps->vui.field_seq_flag)
++        bit_depth = 8;
++
+     return ff_v4l2_request_frame_params(avctx, hw_frames_ctx,
+                                         V4L2_PIX_FMT_HEVC_SLICE, bit_depth);
+ }

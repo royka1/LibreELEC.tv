@@ -1,0 +1,49 @@
+From 538a486df04972377493da1e9d77acd8a42b0440 Mon Sep 17 00:00:00 2001
+From: Roy Kaandorp <roykaandorp@gmail.com>
+Date: Thu, 31 Dec 2026 11:22:30 +0100
+Subject: [PATCH 269/270] media: amlogic: amvdec: accept field pictures in the
+ HEVC DPB
+
+HEVC has no field decoding mode: interlaced video is coded as a sequence
+of pictures that each hold one field (field_seq_flag), and a field is
+decoded like any other picture. field_pic in the DPB entries only tells
+that. The driver refused such entries, so every inter picture of a field
+coded stream failed and the session was aborted.
+
+Ignore field_pic. Unknown DPB entry flags are still refused, now with
+-EINVAL and without a message about fields.
+
+Tested on GXM with 8-bit streams of 1920x540 fields, top and bottom field
+first, with B-pictures: the output is identical to FFmpeg's software
+decoder.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/media/platform/amlogic/amvdec/codec_hevc.c | 11 ++++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/media/platform/amlogic/amvdec/codec_hevc.c b/drivers/media/platform/amlogic/amvdec/codec_hevc.c
+index 9d388d2b2..aa9ed48d3 100644
+--- a/drivers/media/platform/amlogic/amvdec/codec_hevc.c
++++ b/drivers/media/platform/amlogic/amvdec/codec_hevc.c
+@@ -1722,11 +1722,12 @@ static int codec_hevc_refs_from_ctrl(struct amvdec_session *sess)
+ 		struct vb2_buffer *vb;
+ 		struct hevc_frame *tmp;
+ 
+-		if ((e->flags & ~V4L2_HEVC_DPB_ENTRY_LONG_TERM_REFERENCE) ||
+-		    e->field_pic) {
+-			dev_err_ratelimited(sess->core->dev, "HEVC field DPB entry unsupported\n");
+-			return -EOPNOTSUPP;
+-		}
++		/*
++		 * field_pic needs no handling: HEVC decodes a field like any other
++		 * picture, with its own POC and its own capture buffer.
++		 */
++		if (e->flags & ~V4L2_HEVC_DPB_ENTRY_LONG_TERM_REFERENCE)
++			return -EINVAL;
+ 		for (j = 0; j < i; j++)
+ 			if (d->dpb[j].timestamp == e->timestamp ||
+ 			    d->dpb[j].pic_order_cnt_val == e->pic_order_cnt_val)
+-- 
+2.56.1
+

@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roy Kaandorp <roykaandorp@gmail.com>
+Date: Thu, 31 Dec 2026 12:00:00 +0100
+Subject: [PATCH] avcodec/hevc: don't mark frames as fields after a change
+
+The picture timing SEI message only has pic_struct when the SPS sets
+frame_field_info_present_flag. After a change from field pictures to a
+sequence without it, the last value stayed, and every frame was marked as
+an interlaced field. Only use the value when the SPS says it is coded.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+--- a/libavcodec/hevc/refs.c
++++ b/libavcodec/hevc/refs.c
+@@ -180,11 +180,15 @@
+         for (j = 0; j < frame->ctb_count; j++)
+             frame->rpl_tab[j] = frame->rpl;
+ 
+-        if (s->sei.picture_timing.picture_struct == AV_PICTURE_STRUCTURE_TOP_FIELD)
+-            frame->f->flags |= AV_FRAME_FLAG_TOP_FIELD_FIRST;
+-        if ((s->sei.picture_timing.picture_struct == AV_PICTURE_STRUCTURE_TOP_FIELD) ||
+-            (s->sei.picture_timing.picture_struct == AV_PICTURE_STRUCTURE_BOTTOM_FIELD))
+-            frame->f->flags |= AV_FRAME_FLAG_INTERLACED;
++        // without this flag picture_struct is not coded, and can be left from
++        // the sequence before this one
++        if (l->sps->vui.frame_field_info_present_flag) {
++            if (s->sei.picture_timing.picture_struct == AV_PICTURE_STRUCTURE_TOP_FIELD)
++                frame->f->flags |= AV_FRAME_FLAG_TOP_FIELD_FIRST;
++            if ((s->sei.picture_timing.picture_struct == AV_PICTURE_STRUCTURE_TOP_FIELD) ||
++                (s->sei.picture_timing.picture_struct == AV_PICTURE_STRUCTURE_BOTTOM_FIELD))
++                frame->f->flags |= AV_FRAME_FLAG_INTERLACED;
++        }
+ 
+         ret = ff_hwaccel_frame_priv_alloc(s->avctx, &frame->hwaccel_picture_private);
+         if (ret < 0)

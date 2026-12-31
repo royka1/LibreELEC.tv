@@ -1,0 +1,389 @@
+From 40c401b6e0bffd0b76f2de811e5725836a9901fd Mon Sep 17 00:00:00 2001
+From: Roy Kaandorp <roykaandorp@gmail.com>
+Date: Thu, 31 Dec 2026 11:22:30 +0100
+Subject: [PATCH 270/270] media: meson-di: take single fields on GX
+
+HEVC codes interlaced video as separate field pictures, so a decoder
+returns one field per buffer. The deinterlacer only took buffers with
+both fields.
+
+Accept V4L2_FIELD_ALTERNATE on the OUTPUT queue: the format then has the
+height of a field, every buffer holds a V4L2_FIELD_TOP or
+V4L2_FIELD_BOTTOM field, and every field gives one picture of twice the
+height. The hardware works on single fields in either case; only the
+input read interface changes, which reads all lines instead of every
+other line, as the vendor driver does for VIDTYPE_VIU_FIELD.
+
+After a missing field the parity does not alternate. Motion detection
+compares fields of alternating parity, so start over there.
+
+Only GXBB, GXL and GXM offer this, the read setup of the newer SoCs is
+not changed. Tested on GXM: 1080i top and bottom field first and 576i
+give the same pictures, bit for bit, as the same fields in frame buffers,
+and the output for frame buffers is unchanged.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../platform/amlogic/meson-di/meson-di-core.c | 102 ++++++++++++++----
+ .../amlogic/meson-di/meson-di-hw-gx.c         |  37 ++++---
+ .../platform/amlogic/meson-di/meson-di.h      |   6 ++
+ 3 files changed, 109 insertions(+), 36 deletions(-)
+
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-core.c b/drivers/media/platform/amlogic/meson-di/meson-di-core.c
+index f4a20fbd4..ede1b88e0 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-core.c
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-core.c
+@@ -49,6 +49,12 @@ static bool meson_di_field_valid(enum v4l2_field field)
+ 	       field == V4L2_FIELD_INTERLACED_BT;
+ }
+ 
++/* Each source buffer holds one field, as HEVC codes interlaced video */
++static bool meson_di_single_fields(const struct meson_di_ctx *ctx)
++{
++	return ctx->field == V4L2_FIELD_ALTERNATE;
++}
++
+ static bool meson_di_bottom_first(enum v4l2_field field, unsigned int height)
+ {
+ 	if (field == V4L2_FIELD_INTERLACED_BT)
+@@ -61,12 +67,14 @@ static bool meson_di_bottom_first(enum v4l2_field field, unsigned int height)
+ static void meson_di_fill_pix(struct v4l2_pix_format_mplane *pix,
+ 			      const struct meson_di_fmt *fmt, bool capture)
+ {
++	/* the lines of a buffer with one field are half those of the picture */
++	unsigned int div = pix->field == V4L2_FIELD_ALTERNATE ? 2 : 1;
+ 	unsigned int bpl;
+ 
+ 	pix->width = clamp(ALIGN(pix->width, 2), MESON_DI_MIN_WIDTH,
+ 			   MESON_DI_MAX_WIDTH);
+-	pix->height = clamp(ALIGN(pix->height, 4), MESON_DI_MIN_HEIGHT,
+-			    MESON_DI_MAX_HEIGHT);
++	pix->height = clamp(ALIGN(pix->height * div, 4), MESON_DI_MIN_HEIGHT,
++			    MESON_DI_MAX_HEIGHT) / div;
+ 	pix->pixelformat = fmt->fourcc;
+ 	pix->num_planes = fmt->num_planes;
+ 
+@@ -90,7 +98,7 @@ static void meson_di_fill_pix(struct v4l2_pix_format_mplane *pix,
+ static int meson_di_local_alloc(struct meson_di_ctx *ctx)
+ {
+ 	struct meson_di *di = ctx->di;
+-	unsigned int w = ctx->out.pix.width, fh = ctx->out.pix.height / 2;
++	unsigned int w = ctx->out.pix.width, fh = ctx->height / 2;
+ 	unsigned int nr_stride = ALIGN(w * 2, 64);
+ 	unsigned int mtn_stride = ALIGN(w / 2, 64);
+ 	size_t nr = PAGE_ALIGN(nr_stride * fh);
+@@ -160,6 +168,24 @@ static int meson_di_wait(struct meson_di *di, struct completion *done,
+ 	return -ETIMEDOUT;
+ }
+ 
++/* One field in, one picture out */
++static int meson_di_run_field(struct meson_di *di, struct meson_di_ctx *ctx,
++			      const struct meson_di_pre *pre,
++			      const struct meson_di_post *post)
++{
++	int ret;
++
++	ret = meson_di_hw_pre(di, ctx, pre);
++	if (!ret)
++		ret = meson_di_wait(di, &di->pre_done, "pre");
++	if (!ret)
++		ret = meson_di_hw_post(di, ctx, post);
++	if (!ret)
++		ret = meson_di_wait(di, &di->post_done, "post");
++
++	return ret;
++}
++
+ static int meson_di_run(struct meson_di *di, struct meson_di_ctx *ctx,
+ 			const struct meson_di_pre *pre,
+ 			const struct meson_di_post *post)
+@@ -215,6 +241,9 @@ static void meson_di_work(struct work_struct *work)
+ 	struct meson_di_pre pre[2] = {};
+ 	struct meson_di_post post[2] = {};
+ 	enum vb2_buffer_state state;
++	bool single = meson_di_single_fields(ctx);
++	/* fields per source buffer, and pictures per job */
++	unsigned int num = single ? 1 : 2;
+ 	unsigned int seq = ctx->seq;
+ 	enum v4l2_field field;
+ 	bool bottom_first;
+@@ -222,17 +251,28 @@ static void meson_di_work(struct work_struct *work)
+ 	int ret = -ECANCELED;
+ 
+ 	src = v4l2_m2m_src_buf_remove(m2m_ctx);
+-	dst[0] = v4l2_m2m_dst_buf_remove(m2m_ctx);
+-	dst[1] = v4l2_m2m_dst_buf_remove(m2m_ctx);
++	for (i = 0; i < num; i++)
++		dst[i] = v4l2_m2m_dst_buf_remove(m2m_ctx);
+ 
+ 	field = src->field;
+-	if (!meson_di_field_valid(field))
+-		field = ctx->field;
+-	bottom_first = meson_di_bottom_first(field, ctx->out.pix.height);
++	if (single) {
++		bottom_first = field == V4L2_FIELD_BOTTOM;
++		/*
++		 * Two fields of the same parity in a row: one is missing.
++		 * Motion compares fields of alternating parity, start over.
++		 */
++		if (seq && meson_di_loc(ctx, seq - 1)->bottom == bottom_first)
++			seq = 0;
++	} else {
++		if (!meson_di_field_valid(field))
++			field = ctx->field;
++		bottom_first = meson_di_bottom_first(field, ctx->height);
++	}
+ 
+-	for (i = 0; i < 2; i++) {
++	for (i = 0; i < num; i++) {
+ 		unsigned int t = seq + i;
+ 
++		pre[i].in_field = single;
+ 		pre[i].in_stride = ctx->out.pix.plane_fmt[0].bytesperline;
+ 		meson_di_plane_addrs(&src->vb2_buf, &ctx->out.pix,
+ 				     &pre[i].in_y, &pre[i].in_uv);
+@@ -258,19 +298,21 @@ static void meson_di_work(struct work_struct *work)
+ 		} else {
+ 			int err;
+ 
+-			meson_di_hw_size(di, ctx->out.pix.width,
+-					 ctx->out.pix.height);
+-			ret = meson_di_run(di, ctx, pre, post);
++			meson_di_hw_size(di, ctx->out.pix.width, ctx->height);
++			if (single)
++				ret = meson_di_run_field(di, ctx, pre, post);
++			else
++				ret = meson_di_run(di, ctx, pre, post);
+ 			err = meson_di_hw_release(di);
+ 			if (!ret)
+ 				ret = err;
+ 		}
+ 	}
+ 
+-	ctx->seq = ret ? 0 : seq + 2;
++	ctx->seq = ret ? 0 : seq + num;
+ 
+ 	state = ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE;
+-	for (i = 0; i < 2; i++) {
++	for (i = 0; i < num; i++) {
+ 		v4l2_m2m_buf_copy_metadata(src, dst[i]);
+ 		dst[i]->field = V4L2_FIELD_NONE;
+ 		v4l2_m2m_buf_done(dst[i], state);
+@@ -293,7 +335,8 @@ static int meson_di_job_ready(void *priv)
+ 	struct meson_di_ctx *ctx = priv;
+ 
+ 	return v4l2_m2m_num_src_bufs_ready(ctx->fh.m2m_ctx) >= 1 &&
+-	       v4l2_m2m_num_dst_bufs_ready(ctx->fh.m2m_ctx) >= 2;
++	       v4l2_m2m_num_dst_bufs_ready(ctx->fh.m2m_ctx) >=
++	       (meson_di_single_fields(ctx) ? 1 : 2);
+ }
+ 
+ static void meson_di_job_abort(void *priv)
+@@ -343,10 +386,16 @@ static int meson_di_buf_prepare(struct vb2_buffer *vb)
+ 
+ 	if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type)) {
+ 		pix = &ctx->out.pix;
+-		if (vbuf->field == V4L2_FIELD_ANY)
+-			vbuf->field = ctx->field;
+-		if (!meson_di_field_valid(vbuf->field))
+-			return -EINVAL;
++		if (meson_di_single_fields(ctx)) {
++			if (vbuf->field != V4L2_FIELD_TOP &&
++			    vbuf->field != V4L2_FIELD_BOTTOM)
++				return -EINVAL;
++		} else {
++			if (vbuf->field == V4L2_FIELD_ANY)
++				vbuf->field = ctx->field;
++			if (!meson_di_field_valid(vbuf->field))
++				return -EINVAL;
++		}
+ 	} else {
+ 		pix = &ctx->cap.pix;
+ 		vbuf->field = V4L2_FIELD_NONE;
+@@ -520,13 +569,15 @@ static int meson_di_try_fmt(struct file *file, void *priv,
+ 
+ 	if (!out) {
+ 		pix->width = ctx->out.pix.width;
+-		pix->height = ctx->out.pix.height;
++		pix->height = ctx->height;
+ 		pix->field = V4L2_FIELD_NONE;
+ 		pix->colorspace = ctx->colorspace;
+ 		pix->ycbcr_enc = ctx->ycbcr_enc;
+ 		pix->quantization = ctx->quantization;
+ 		pix->xfer_func = ctx->xfer_func;
+-	} else if (!meson_di_field_valid(pix->field)) {
++	} else if (!meson_di_field_valid(pix->field) &&
++		   !(pix->field == V4L2_FIELD_ALTERNATE &&
++		     ctx->di->data->fields)) {
+ 		pix->field = V4L2_FIELD_INTERLACED_TB;
+ 	}
+ 
+@@ -558,8 +609,11 @@ static int meson_di_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
+ 		ctx->quantization = pix->quantization;
+ 		ctx->xfer_func = pix->xfer_func;
+ 
++		ctx->height = pix->height;
++		if (meson_di_single_fields(ctx))
++			ctx->height *= 2;
+ 		ctx->cap.pix.width = pix->width;
+-		ctx->cap.pix.height = pix->height;
++		ctx->cap.pix.height = ctx->height;
+ 		meson_di_fill_pix(&ctx->cap.pix, ctx->cap.fmt, true);
+ 	} else {
+ 		ctx->cap.pix = *pix;
+@@ -610,6 +664,7 @@ static void meson_di_default_fmt(struct meson_di_ctx *ctx)
+ 	ctx->colorspace = V4L2_COLORSPACE_REC709;
+ 	meson_di_fill_pix(&ctx->out.pix, ctx->out.fmt, false);
+ 	meson_di_fill_pix(&ctx->cap.pix, ctx->cap.fmt, true);
++	ctx->height = ctx->out.pix.height;
+ }
+ 
+ static int meson_di_open(struct file *file)
+@@ -921,16 +976,19 @@ static void meson_di_remove(struct platform_device *pdev)
+ static const struct meson_di_data meson_di_gxbb_data = {
+ 	.soc = MESON_DI_GXBB,
+ 	.gx = true,
++	.fields = true,
+ };
+ 
+ static const struct meson_di_data meson_di_gxl_data = {
+ 	.soc = MESON_DI_GXL,
+ 	.gx = true,
++	.fields = true,
+ };
+ 
+ static const struct meson_di_data meson_di_gxm_data = {
+ 	.soc = MESON_DI_GXM,
+ 	.gx = true,
++	.fields = true,
+ };
+ 
+ static const struct meson_di_data meson_di_g12a_data = {
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di-hw-gx.c b/drivers/media/platform/amlogic/meson-di/meson-di-hw-gx.c
+index 8583a0cef..1df8ae5a9 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di-hw-gx.c
++++ b/drivers/media/platform/amlogic/meson-di/meson-di-hw-gx.c
+@@ -169,12 +169,15 @@ static u32 gx_pre_urgent(struct meson_di *di)
+ 	return di->data->soc == MESON_DI_GXBB ? 0 : GX_URGENT;
+ }
+ 
+-/* One field of an NV12 frame, converted to 4:2:2 (vendor set_di_inp_mif) */
++/*
++ * One field of NV12, converted to 4:2:2 (vendor set_di_inp_mif): every other
++ * line of a frame, or with "single" all lines of a buffer with one field.
++ */
+ static void gx_rd_nv12_field(struct meson_di *di, const struct gx_rd_mif *m,
+ 			     u32 canvas, unsigned int w, unsigned int h,
+-			     bool bottom)
++			     bool bottom, bool single)
+ {
+-	unsigned int f = bottom ? 1 : 0;
++	unsigned int f = bottom && !single ? 1 : 0;
+ 	/* reset on go field, chroma and luma urgent */
+ 	u32 gen = gx_pre_urgent(di) ? BIT(29) | BIT(28) | BIT(27) : 0;
+ 
+@@ -184,13 +187,18 @@ static void gx_rd_nv12_field(struct meson_di *di, const struct gx_rd_mif *m,
+ 	gx_rd_8bit(di, m);
+ 	di_write(di, m->canvas, canvas);
+ 	di_write(di, m->luma_x, (w - 1) << 16);
+-	di_write(di, m->luma_y, (h - 2 + f) << 16 | f);
+ 	di_write(di, m->chroma_x, (w / 2 - 1) << 16);
+-	di_write(di, m->chroma_y, (h / 2 - 2 + f) << 16 | f);
+-	/* read every other line */
+-	di_write(di, m->rpt_loop, 0x1111);
+-	di_write(di, m->luma_pat, 0x80);
+-	di_write(di, m->chroma_pat, 0x80);
++	if (single) {
++		di_write(di, m->luma_y, (h / 2 - 1) << 16);
++		di_write(di, m->chroma_y, (h / 4 - 1) << 16);
++	} else {
++		di_write(di, m->luma_y, (h - 2 + f) << 16 | f);
++		di_write(di, m->chroma_y, (h / 2 - 2 + f) << 16 | f);
++	}
++	/* in a frame, read every other line */
++	di_write(di, m->rpt_loop, single ? 0 : 0x1111);
++	di_write(di, m->luma_pat, single ? 0 : 0x80);
++	di_write(di, m->chroma_pat, single ? 0 : 0x80);
+ 	di_write(di, m->dummy, 0x00808000);
+ 	di_write(di, m->fifo, GX_FIFO_SIZE);
+ 	di_write(di, m->fmt_ctrl, BIT(21) | BIT(20) | BIT(16) |
+@@ -323,7 +331,8 @@ int meson_di_gx_release(struct meson_di *di)
+ static int gx_pre_canvases(struct meson_di *di, struct meson_di_ctx *ctx,
+ 			   const struct meson_di_pre *p, bool ma)
+ {
+-	unsigned int h = ctx->out.pix.height, fh = h / 2;
++	unsigned int fh = ctx->height / 2;
++	unsigned int h = p->in_field ? fh : ctx->height;
+ 	unsigned int ns = ctx->nr_stride, ms = ctx->mtn_stride;
+ 	int ret;
+ 
+@@ -369,7 +378,7 @@ static void gx_pre_ma(struct meson_di *di, unsigned int w, unsigned int fh)
+ int meson_di_gx_pre(struct meson_di *di, struct meson_di_ctx *ctx,
+ 		    const struct meson_di_pre *p)
+ {
+-	unsigned int w = ctx->out.pix.width, h = ctx->out.pix.height;
++	unsigned int w = ctx->out.pix.width, h = ctx->height;
+ 	unsigned int fh = h / 2;
+ 	/* motion needs the fields n - 1 and n - 2 from the local buffers */
+ 	bool ma = p->mem && p->chan2;
+@@ -386,7 +395,7 @@ int meson_di_gx_pre(struct meson_di *di, struct meson_di_ctx *ctx,
+ 	if (ret)
+ 		return ret;
+ 
+-	gx_rd_nv12_field(di, &gx_inp, inp, w, h, bottom);
++	gx_rd_nv12_field(di, &gx_inp, inp, w, h, bottom, p->in_field);
+ 	if (ma) {
+ 		gx_rd_422(di, &gx_mem, di->cvs[MESON_DI_CVS_MEM], w, fh,
+ 			  GX_PRE_HOLD_LINES, urgent);
+@@ -395,7 +404,7 @@ int meson_di_gx_pre(struct meson_di *di, struct meson_di_ctx *ctx,
+ 		gx_pre_ma(di, w, fh);
+ 	} else {
+ 		/* the pre does not start without its memory channel */
+-		gx_rd_nv12_field(di, &gx_mem, inp, w, h, bottom);
++		gx_rd_nv12_field(di, &gx_mem, inp, w, h, bottom, p->in_field);
+ 	}
+ 
+ 	di_write(di, DI_NRWR_X, w - 1);
+@@ -462,7 +471,7 @@ static void gx_pre_finish(struct meson_di *di)
+ int meson_di_gx_post(struct meson_di *di, struct meson_di_ctx *ctx,
+ 		     const struct meson_di_post *p)
+ {
+-	unsigned int w = ctx->out.pix.width, h = ctx->out.pix.height;
++	unsigned int w = ctx->out.pix.width, h = ctx->height;
+ 	unsigned int fh = h / 2, q = h / 4;
+ 	unsigned int ns = ctx->nr_stride;
+ 	bool normal = p->prev && p->next;
+diff --git a/drivers/media/platform/amlogic/meson-di/meson-di.h b/drivers/media/platform/amlogic/meson-di/meson-di.h
+index 6969bd301..6a72e6010 100644
+--- a/drivers/media/platform/amlogic/meson-di/meson-di.h
++++ b/drivers/media/platform/amlogic/meson-di/meson-di.h
+@@ -61,6 +61,8 @@ struct meson_di_data {
+ 	bool v3;
+ 	/* pre-G12A: the post stage reads through VD1, one interrupt */
+ 	bool gx;
++	/* takes single fields (V4L2_FIELD_ALTERNATE) as well as frames */
++	bool fields;
+ };
+ 
+ struct meson_di_fmt {
+@@ -85,6 +87,8 @@ struct meson_di_ctx {
+ 	struct meson_di *di;
+ 	struct meson_di_q out;
+ 	struct meson_di_q cap;
++	/* lines of the output picture; a source buffer has half if it is a field */
++	unsigned int height;
+ 	enum v4l2_field field;
+ 	enum v4l2_colorspace colorspace;
+ 	enum v4l2_ycbcr_encoding ycbcr_enc;
+@@ -134,6 +138,8 @@ struct meson_di_pre {
+ 	dma_addr_t in_y;
+ 	dma_addr_t in_uv;
+ 	unsigned int in_stride;
++	/* the input buffer holds only this field */
++	bool in_field;
+ 	const struct meson_di_local *wr;
+ 	const struct meson_di_local *mem;
+ 	const struct meson_di_local *chan2;
+-- 
+2.56.1
+

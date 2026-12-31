@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roy Kaandorp <roykaandorp@gmail.com>
+Date: Thu, 31 Dec 2026 12:00:00 +0100
+Subject: [PATCH] DVDVideoCodecDRMPRIME: deinterlace HEVC field pictures
+
+HEVC codes interlaced video as pictures of one field each, and FFmpeg
+returns every field as a frame of half the height: 1920x540 for 1080i.
+The deinterlacers took such a field for a complete frame, and it was
+shown in 32:9.
+
+Recognise fields, and use filters that make full frames of them:
+deinterlace_v4l2m2m with its option for single fields, or else weave in
+front of bwdif. Select the filter again when the stream changes between
+fields and frames, after a seek, and, for weave, when a field is missing.
+
+Correct the aspect ratio. It is meant for the frame, but some streams
+give the ratio of the single field. Without deinterlacing, a field is now
+shown at the height of the frame. Matroska files give the ratio of the
+stored picture, a single field, and VideoPlayer prefers that one, so
+correct it there as well.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
+@@ -182,6 +182,25 @@
+          fmt == AV_PIX_FMT_NV12;
+ }
+ 
++// Sample aspect ratio of a single field, shown as a picture of its own (frame = false) or as part
++// of the frame of twice the height that the deinterlacer makes (frame = true).
++//
++// The stream should give the ratio for the frame, but some give it for the field, for players that
++// show the fields as they are. Tell them apart by the shape of the field: with a ratio for the frame
++// it is at least 2.67:1 (half of a 4:3 frame), with a ratio for the field it is that of the video.
++static AVRational GetFieldAspect(const AVFrame* field, bool frame)
++{
++  AVRational sar = field->sample_aspect_ratio;
++  if (sar.num <= 0 || sar.den <= 0)
++    sar = {1, 1};
++
++  const bool forFrame = av_q2d(sar) * field->width / field->height > 2.5;
++  if (frame == forFrame)
++    return sar;
++
++  return av_mul_q(sar, frame ? AVRational{2, 1} : AVRational{1, 2});
++}
++
+ static const AVCodecHWConfig* FindHWConfig(const AVCodec* codec)
+ {
+   if (!CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+@@ -498,6 +517,10 @@
+   m_filters.clear();
+   FilterClose();
+ 
++  // the first field after a seek can have the other parity
++  if (m_fieldPictures)
++    m_checkedDeinterlace = false;
++
+   do
+   {
+     int ret = avcodec_receive_frame(m_pCodecContext, m_pFrame);
+@@ -755,12 +778,20 @@
+       if (name.find(i == 0 ? "deinterlace" : "bwdif") == std::string::npos)
+         continue;
+ 
++      if (name == "bwdif" || name == "yadif")
++      {
++        name += "=1:-1:1";
++        // join the fields to frames first
++        if (m_fieldPictures)
++          name = std::string("weave=first_field=") + (m_topField ? "top," : "bottom,") + name;
++      }
++      else if (m_fieldPictures)
++        name += "=fields=1";
++
+       if (FilterOpen(name, true))
+       {
+         FilterClose();
+         m_deintFilterName = name;
+-        if (name == "bwdif" || name == "yadif")
+-          m_deintFilterName += "=1:-1:1";
+ 
+         CLog::Log(LOGDEBUG, "CDVDVideoCodecDRMPRIME::{} - found deinterlacing filter {}",
+                   __FUNCTION__, name);
+@@ -1186,6 +1217,24 @@
+     return VC_ERROR;
+   }
+ 
++  // HEVC codes interlaced video as pictures of one field each. FFmpeg returns every field as a
++  // frame of half the height, and with this codec only fields have the interlaced flag.
++  const bool fieldPicture = m_pCodecContext->codec_id == AV_CODEC_ID_HEVC &&
++                            (m_pFrame->flags & AV_FRAME_FLAG_INTERLACED) != 0;
++  const bool topField = (m_pFrame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) != 0;
++
++  // Fields and frames need a different filter. The weave filter joins the fields two by two, so
++  // it also has to start again when one is missing.
++  if (fieldPicture != m_fieldPictures ||
++      (fieldPicture && topField == m_topField && m_filters.starts_with("weave")))
++  {
++    m_checkedDeinterlace = false;
++    m_filters.clear();
++    FilterClose();
++  }
++  m_fieldPictures = fieldPicture;
++  m_topField = topField;
++
+   AVPixelFormat pix_fmt = static_cast<AVPixelFormat>(m_pFrame->format);
+   if (!m_checkedDeinterlace)
+   {
+@@ -1233,6 +1282,10 @@
+         FilterClose();
+     }
+ 
++    if (m_fieldPictures)
++      m_pFrame->sample_aspect_ratio =
++          GetFieldAspect(m_pFrame, m_pFilterGraph && filterChain == m_deintFilterName);
++
+     if (m_pFilterGraph)
+     {
+       if (ProcessFilterIn() != VC_PICTURE)
+@@ -1243,6 +1296,9 @@
+   {
+     m_filters.clear();
+     FilterClose();
++
++    if (m_fieldPictures)
++      m_pFrame->sample_aspect_ratio = GetFieldAspect(m_pFrame, false);
+   }
+ 
+   const auto pixelFormat = static_cast<AVPixelFormat>(m_pFrame->format);
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.h
+@@ -63,6 +63,8 @@
+   CDVDCodecOptions m_options;
+   double m_DAR = 1.0;
+   bool m_checkedDeinterlace = false;
++  bool m_fieldPictures = false; //!< the decoder returns single fields (interlaced HEVC)
++  bool m_topField = false; //!< the last single field was a top field
+   AVCodecContext* m_pCodecContext = nullptr;
+   AVFrame* m_pFrame = nullptr;
+   AVPixelFormat m_reportedPixelFormat = AV_PIX_FMT_NONE;
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -735,13 +735,21 @@
+       m_picture.pts = m_picture.dts;
+ 
+     // use forced aspect if any
+-    if (m_fForcedAspectRatio != 0.0f)
++    float forcedAspectRatio = m_fForcedAspectRatio;
++
++    // Interlaced HEVC is stored as single fields, and the container can give the aspect ratio of a
++    // field that is shown without the other one, like 32:9 for 1920x540
++    if (m_hints.codec == AV_CODEC_ID_HEVC && m_processInfo.GetVideoInterlaced() &&
++        forcedAspectRatio > 2.5f)
++      forcedAspectRatio /= 2;
++
++    if (forcedAspectRatio != 0.0f)
+     {
+-      m_picture.iDisplayWidth = (int) (m_picture.iDisplayHeight * m_fForcedAspectRatio);
++      m_picture.iDisplayWidth = (int)(m_picture.iDisplayHeight * forcedAspectRatio);
+       if (m_picture.iDisplayWidth > m_picture.iWidth)
+       {
+         m_picture.iDisplayWidth =  m_picture.iWidth;
+-        m_picture.iDisplayHeight = (int) (m_picture.iDisplayWidth / m_fForcedAspectRatio);
++        m_picture.iDisplayHeight = (int)(m_picture.iDisplayWidth / forcedAspectRatio);
+       }
+     }
+ 
